@@ -108,6 +108,11 @@ void ClangOpcodesEmitter::EmitEnum(raw_ostream &OS, StringRef N,
     OS << "OP_" << ID << ",\n";
   });
   OS << "#endif\n";
+  OS << "#ifdef GET_OPCODE_NAME_CASES\n";
+  Enumerate(R, N, [&OS](ArrayRef<const Record *>, const Twine &ID) {
+    OS << "case OP_" << ID << ": return \"" << ID << "\";\n";
+  });
+  OS << "#endif\n";
 }
 
 void ClangOpcodesEmitter::EmitInterpFnDispatchers(raw_ostream &OS, StringRef N,

@@ -150,3 +150,14 @@ bool DynamicAllocator::deallocate(const Expr *Source,
 
   return true;
 }
+
+void DynamicAllocator::visitAllocations(void *Context,
+                                        AllocationHandler Handler) const {
+  for (const auto &[Source, Site] : AllocationSites)
+    for (const Allocation &Allocation : Site.Allocations)
+      Handler(Context, Source, Allocation.block(), Site.AllocForm,
+              /*Alive=*/true);
+  for (const Allocation &Allocation : DeadAllocations)
+    Handler(Context, Allocation.block()->getDescriptor()->asExpr(),
+            Allocation.block(), Form::NonArray, /*Alive=*/false);
+}

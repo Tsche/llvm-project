@@ -37,6 +37,7 @@ public:
     Array,
     Operator,
   };
+  using AllocationHandler = void (*)(void *, const Expr *, Block *, Form, bool);
 
 private:
   struct Allocation {
@@ -99,6 +100,10 @@ public:
   }
 
   bool hasAllocations() const { return !AllocationSites.empty(); }
+
+  /// Visits live allocations and deleted allocations retained by outstanding
+  /// interpreter pointers.
+  void visitAllocations(void *Context, AllocationHandler Handler) const;
 
 private:
   llvm::DenseMap<const Expr *, AllocationSite> AllocationSites;

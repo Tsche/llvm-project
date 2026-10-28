@@ -32,13 +32,37 @@ EvalEmitter::EvalEmitter(Context &Ctx, Program &P, Expr::EvalStatus &Status,
 /// pointing into a Block in the EvalEmitter.
 void EvalEmitter::cleanup() { S.cleanup(); }
 
+void EvalEmitter::startEvaluation(DeclOrExpr Source) {
+  EvalResult.setSource(Source);
+  if (LLVM_UNLIKELY(Ctx.hasDebugger())) {
+    SourceInfo Info = Source.isDecl() ? SourceInfo(Source.asDecl())
+                                      : SourceInfo(Source.asExpr());
+    Ctx.raiseDebugEvent({DebugOperation::EvaluationStarted, S, Info});
+  }
+}
+
+EvaluationResult EvalEmitter::finishEvaluation() {
+  if (LLVM_UNLIKELY(Ctx.hasDebugger())) {
+    SourceInfo Source = EvalResult.Source.isDecl()
+                            ? SourceInfo(EvalResult.Source.asDecl())
+                            : SourceInfo(EvalResult.Source.asExpr());
+    const APValue *Value = EvalResult.Kind == EvaluationResult::Valid &&
+                                   !EvalResult.Value.isAbsent()
+                               ? &EvalResult.Value
+                               : nullptr;
+    Ctx.raiseDebugEvent({DebugOperation::EvaluationEnded, S, Source,
+                         EvalResult.isInvalid(), Value});
+  }
+  return std::move(EvalResult);
+}
+
 EvaluationResult EvalEmitter::interpretExpr(const Expr *E,
                                             bool ConvertResultToRValue,
                                             bool DestroyToplevelScope) {
   S.setEvalLocation(E->getExprLoc());
   this->ConvertResultToRValue = ConvertResultToRValue && !isa<ConstantExpr>(E);
   this->CheckFullyInitialized = isa<ConstantExpr>(E) && !E->isGLValue();
-  EvalResult.setSource(E);
+  startEvaluation(E);
 
   if (!this->visitExpr(E, DestroyToplevelScope)) {
     // EvalResult may already have a result set, but something failed
@@ -46,7 +70,7 @@ EvaluationResult EvalEmitter::interpretExpr(const Expr *E,
     EvalResult.setInvalid();
   }
 
-  return std::move(this->EvalResult);
+  return finishEvaluation();
 }
 
 EvaluationResult EvalEmitter::interpretDecl(const VarDecl *VD, const Expr *Init,
@@ -56,7 +80,7 @@ EvaluationResult EvalEmitter::interpretDecl(const VarDecl *VD, const Expr *Init,
   this->CheckFullyInitialized = CheckFullyInitialized;
   S.EvaluatingDecl = VD;
   S.setEvalLocation(VD->getLocation());
-  EvalResult.setSource(VD);
+  startEvaluation(VD);
 
   QualType T = VD->getType();
   this->ConvertResultToRValue = !Init->isGLValue() && !T->isPointerType() &&
@@ -67,7 +91,7 @@ EvaluationResult EvalEmitter::interpretDecl(const VarDecl *VD, const Expr *Init,
 
   S.EvaluatingDecl = nullptr;
   updateGlobalTemporaries();
-  return std::move(this->EvalResult);
+  return finishEvaluation();
 }
 
 EvaluationResult EvalEmitter::interpretDestructor(const VarDecl *VD,
@@ -76,13 +100,13 @@ EvaluationResult EvalEmitter::interpretDestructor(const VarDecl *VD,
   S.setEvalLocation(VD->getLocation());
   S.EvaluatingDecl = VD;
   S.EvalKind = EvaluationKind::Dtor;
-  EvalResult.setSource(VD);
+  startEvaluation(VD);
 
   if (!this->visitDtorCall(VD, Value))
     EvalResult.setInvalid();
 
   S.EvaluatingDecl = nullptr;
-  return std::move(this->EvalResult);
+  return finishEvaluation();
 }
 
 EvaluationResult EvalEmitter::interpretAsPointer(const Expr *E,
@@ -91,7 +115,7 @@ EvaluationResult EvalEmitter::interpretAsPointer(const Expr *E,
   this->ConvertResultToRValue = false;
   this->CheckFullyInitialized = false;
   this->PtrCB = PtrCB;
-  EvalResult.setSource(E);
+  startEvaluation(E);
 
   if (!this->visitExpr(E, true)) {
     // EvalResult may already have a result set, but something failed
@@ -99,7 +123,7 @@ EvaluationResult EvalEmitter::interpretAsPointer(const Expr *E,
     EvalResult.setInvalid();
   }
 
-  return std::move(this->EvalResult);
+  return finishEvaluation();
 }
 
 EvaluationResult EvalEmitter::interpretAsLValuePointer(const Expr *E,
@@ -108,12 +132,12 @@ EvaluationResult EvalEmitter::interpretAsLValuePointer(const Expr *E,
   this->ConvertResultToRValue = false;
   this->CheckFullyInitialized = false;
   this->PtrCB = PtrCB;
-  EvalResult.setSource(E);
+  startEvaluation(E);
 
   if (!this->visitLValueExpr(E, true))
     EvalResult.setInvalid();
 
-  return std::move(this->EvalResult);
+  return finishEvaluation();
 }
 
 bool EvalEmitter::interpretCall(const FunctionDecl *FD, const Expr *E) {

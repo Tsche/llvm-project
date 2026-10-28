@@ -1,0 +1,380 @@
+{
+  "name": "metadbg",
+  "displayName": "metadbg",
+  "description": "Debug Clang constant evaluation with metadbg.",
+  "version": "0.4.0",
+  "publisher": "tsche",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Debug sessions execute a locally configured compiler tool with arguments from the workspace."
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "categories": [
+    "Debuggers"
+  ],
+  "keywords": [
+    "C",
+    "C++",
+    "Clang",
+    "constexpr",
+    "debugger"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "clang-constexpr.debugCurrentFile",
+        "title": "Debug Current C/C++ File",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.showOutput",
+        "title": "Show Debugger Logs",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.generateTrace",
+        "title": "Generate Clang Traces",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.openTrace",
+        "title": "Open Clang Trace(s)",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.openSettings",
+        "title": "Open Extension Settings",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.toggleStepGranularity",
+        "title": "Toggle Expression/Opcode Stepping",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.showDisassembly",
+        "title": "Show Constexpr Disassembly",
+        "category": "metadbg"
+      }
+    ],
+    "views": {
+      "debug": [
+        {
+          "type": "webview",
+          "id": "clang-constexpr.disassembly",
+          "name": "Constexpr Disassembly",
+          "when": "debugType == clang-constexpr"
+        },
+        {
+          "type": "webview",
+          "id": "clang-constexpr.memory",
+          "name": "Constexpr Memory",
+          "when": "debugType == clang-constexpr"
+        }
+      ]
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "clang-constexpr.debugCurrentFile",
+          "when": "resourceLangId == c || resourceLangId == cpp"
+        },
+        {
+          "command": "clang-constexpr.showOutput"
+        },
+        {
+          "command": "clang-constexpr.generateTrace",
+          "when": "resourceLangId == c || resourceLangId == cpp"
+        },
+        {
+          "command": "clang-constexpr.openTrace"
+        },
+        {
+          "command": "clang-constexpr.openSettings"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "metadbg",
+      "properties": {
+        "clang-constexpr.debugAdapterPath": {
+          "type": "string",
+          "default": "clang-constexpr-debug",
+          "scope": "machine-overridable",
+          "markdownDescription": "Path to the `clang-constexpr-debug` executable, or its name if it is available on `PATH`. The extension starts it with `--dap`."
+        },
+        "clang-constexpr.defaultArguments": {
+          "type": "array",
+          "default": [],
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          },
+          "markdownDescription": "Clang arguments used when a debug configuration does not specify `args`. Do not include the compiler executable or source file."
+        },
+        "clang-constexpr.defaultStopOnEntry": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "Whether newly generated debug configurations stop at the first constant-evaluation operation when no source breakpoints are set."
+        },
+        "clang-constexpr.defaultSkipStandardLibrary": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "Whether generated debug configurations step over code in Clang system headers. Explicit breakpoints in those headers are still honored."
+        },
+        "clang-constexpr.defaultSkipTemplateInstantiations": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "Whether generated debug configurations ignore template instantiations as evaluation roots, including their dependent evaluation trees."
+        },
+        "clang-constexpr.defaultStepGranularity": {
+          "type": "string",
+          "enum": ["expression", "opcode"],
+          "enumDescriptions": [
+            "Step between complete source-expression opcode groups.",
+            "Step one constexpr interpreter opcode at a time."
+          ],
+          "default": "expression",
+          "scope": "resource",
+          "markdownDescription": "Initial stepping granularity for generated debug configurations. It can be changed during a stopped session from the Constexpr Disassembly view."
+        },
+        "clang-constexpr.trace": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "enumDescriptions": [
+            "Log session lifecycle and errors only.",
+            "Also log DAP message summaries.",
+            "Log complete DAP messages. This may include source paths and variable values."
+          ],
+          "default": "off",
+          "scope": "resource",
+          "markdownDescription": "Controls Debug Adapter Protocol logging in the Clang Constexpr output channel."
+        },
+        "clang-constexpr.speedscopePath": {
+          "type": "string",
+          "default": "speedscope",
+          "scope": "machine-overridable",
+          "markdownDescription": "Path to the `speedscope` executable, or its name if it is available on `PATH`. Install it with `npm install -g speedscope`."
+        },
+        "clang-constexpr.openSpeedscopeAfterGeneration": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Open both successfully generated traces in speedscope."
+        },
+        "clang-constexpr.traceColorMetric": {
+          "type": "string",
+          "enum": ["steps", "maximumDepth", "compileTime"],
+          "enumDescriptions": [
+            "Color source lines by constexpr bytecode steps.",
+            "Color source lines by the maximum constexpr stack depth.",
+            "Color source lines by Clang frontend wall time from -ftime-trace."
+          ],
+          "default": "steps",
+          "scope": "resource",
+          "markdownDescription": "Metric used for the green-to-red constexpr trace indicator."
+        },
+        "clang-constexpr.traceCostAggregation": {
+          "type": "string",
+          "enum": ["average", "total"],
+          "enumDescriptions": [
+            "Color by average cost per evaluation, line visit, or compiler event.",
+            "Color by the total attributed cost."
+          ],
+          "default": "average",
+          "scope": "resource",
+          "markdownDescription": "Whether step and compiler-time colors use averages or totals. Hovers always show both."
+        },
+        "clang-constexpr.traceFoldRecallWeight": {
+          "type": "string",
+          "enum": ["once", "reevaluate"],
+          "enumDescriptions": [
+            "Count the work that created a folded value once; cached recalls only increment the displayed recall counter.",
+            "Weight each cached recall as though the original expression had been evaluated again."
+          ],
+          "default": "once",
+          "scope": "resource",
+          "markdownDescription": "Controls how cached fold recalls affect source color weights. The trace always records the actual fold computation only once."
+        },
+        "clang-constexpr.traceStepGreenThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1,
+          "scope": "resource",
+          "markdownDescription": "Step count displayed as green. Values between this and the red threshold use a gradient."
+        },
+        "clang-constexpr.traceStepRedThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "default": 100,
+          "scope": "resource",
+          "markdownDescription": "Step count displayed as red."
+        },
+        "clang-constexpr.traceDepthGreenThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1,
+          "scope": "resource",
+          "markdownDescription": "Maximum stack depth displayed as green. Values between this and the red threshold use a gradient."
+        },
+        "clang-constexpr.traceDepthRedThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "default": 12,
+          "scope": "resource",
+          "markdownDescription": "Maximum stack depth displayed as red."
+        },
+        "clang-constexpr.traceCompileTimeGreenThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "default": 100,
+          "scope": "resource",
+          "markdownDescription": "Compiler time in microseconds displayed as green."
+        },
+        "clang-constexpr.traceCompileTimeRedThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "default": 10000,
+          "scope": "resource",
+          "markdownDescription": "Compiler time in microseconds displayed as red."
+        },
+        "clang-constexpr.ftimeTraceGranularity": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "scope": "resource",
+          "markdownDescription": "Minimum duration in microseconds for generated `-ftime-trace` events. Zero retains short constant-evaluation events needed for source correlation."
+        },
+        "clang-constexpr.ftimeTraceVerbose": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Pass `-ftime-trace-verbose` when generating the compiler time trace to retain additional source details."
+        }
+      }
+    },
+    "debuggers": [
+      {
+        "type": "clang-constexpr",
+        "label": "Clang constexpr",
+        "languages": [
+          "c",
+          "cpp"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Absolute path to the C or C++ source file whose constant evaluation should be debugged."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory used to interpret compiler arguments. Defaults to the workspace folder."
+              },
+              "args": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "description": "Clang arguments, excluding the compiler executable and source file."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "Stop at the first constant-evaluation operation when no source breakpoints are set."
+              },
+              "skipStandardLibrary": {
+                "type": "boolean",
+                "default": false,
+                "description": "Step over code in Clang system headers while preserving explicit breakpoints."
+              },
+              "skipTemplateInstantiations": {
+                "type": "boolean",
+                "default": false,
+                "description": "Ignore template instantiations as evaluation roots and skip their dependent evaluation trees."
+              },
+              "stepGranularity": {
+                "type": "string",
+                "enum": ["expression", "opcode"],
+                "default": "expression",
+                "description": "Step by complete source expressions or individual constexpr interpreter opcodes."
+              },
+              "opcodeEvents": {
+                "type": "boolean",
+                "default": true,
+                "description": "Stream interpreter opcode disassembly to the metadbg extension view."
+              },
+              "debugAdapterPath": {
+                "type": "string",
+                "description": "Override the clang-constexpr-debug executable for this launch configuration."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "clang-constexpr",
+            "request": "launch",
+            "name": "Debug constexpr in current file",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "args": [
+              "-std=c++20"
+            ],
+            "stopOnEntry": false,
+            "skipStandardLibrary": false,
+            "skipTemplateInstantiations": false,
+            "stepGranularity": "expression"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Clang constexpr: Launch",
+            "description": "Debug constant evaluation in a C or C++ source file.",
+            "body": {
+              "type": "clang-constexpr",
+              "request": "launch",
+              "name": "${1:Debug constexpr}",
+              "program": "^\"\\${file}\"",
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "args": [
+                "${2:-std=c++23}"
+              ],
+              "stopOnEntry": false,
+              "skipStandardLibrary": false,
+              "skipTemplateInstantiations": false,
+              "stepGranularity": "expression"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

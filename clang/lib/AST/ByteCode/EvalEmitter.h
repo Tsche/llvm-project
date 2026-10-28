@@ -121,6 +121,9 @@ protected:
   std::optional<SourceInfo> LocOverride = std::nullopt;
 
 private:
+  void startEvaluation(DeclOrExpr Source);
+  EvaluationResult finishEvaluation();
+
   /// Current compilation context.
   Context &Ctx;
   /// Current program.

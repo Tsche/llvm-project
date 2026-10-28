@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{CSP_SOURCE}}; script-src 'nonce-{{NONCE}}';">
+  <link rel="stylesheet" href="{{STYLE_URI}}">
+</head>
+<body>
+  <table>
+    <thead><tr><th>storage</th><th>item</th><th>value/source</th><th>address</th><th>bytes</th><th>ASCII</th></tr></thead>
+    <tbody id="content"></tbody>
+  </table>
+  <div id="empty">Operand-stack and dynamic-allocation memory appears while the interpreter is stopped.</div>
+  <script nonce="{{NONCE}}" src="{{SCRIPT_URI}}"></script>
+</body>
+</html>

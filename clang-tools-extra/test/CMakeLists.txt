@@ -28,6 +28,8 @@ set(CLANG_TOOLS_TEST_DEPS
   # Individual tools we test.
   clang-apply-replacements
   clang-change-namespace
+  clang-constexpr-cov
+  clang-constexpr-debug
   clang-doc
   clang-include-fixer
   clang-move

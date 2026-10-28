@@ -1,0 +1,13 @@
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--vscode-foreground); background: var(--vscode-sideBar-background); font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size); overflow: auto; }
+table { width: 100%; min-width: 64ch; border-collapse: collapse; table-layout: auto; }
+thead { position: sticky; top: 0; color: var(--vscode-descriptionForeground); background: var(--vscode-sideBar-background); font: 10px/18px var(--vscode-font-family); text-transform: uppercase; }
+th { border-bottom: 1px solid var(--vscode-editorGroup-border); text-align: left; font-weight: normal; }
+th, td { padding: 2px 6px; white-space: nowrap; }
+tbody tr:nth-child(even) { background: var(--vscode-editor-inactiveSelectionBackground); }
+tbody tr:hover { background: var(--vscode-list-hoverBackground); }
+tbody tr.heap { background: var(--vscode-diffEditor-insertedTextBackground); }
+tbody tr.freed { background: var(--vscode-diffEditor-removedTextBackground); opacity: .8; }
+tbody tr.writable { cursor: pointer; }
+td:nth-child(4), td:nth-child(5), td:nth-child(6) { font-variant-numeric: tabular-nums; }
+#empty { padding: 12px 7px; color: var(--vscode-descriptionForeground); }

@@ -274,9 +274,6 @@ static bool CheckTemporary(InterpState &S, CodePtr OpPC, const Pointer &Ptr,
   return CheckTemporary(S, OpPC, Ptr.block(), AK);
 }
 
-PRESERVE_NONE static bool BCP(InterpState &S, CodePtr OpPC, int32_t Offset,
-                              PrimType PT);
-
 bool diagnoseShiftFailure(InterpState &S, CodePtr OpPC, ShiftFailure Failure,
                           const APSInt *Value, unsigned Bits) {
   switch (Failure) {
@@ -3826,6 +3823,9 @@ bool Interpret(InterpState &S) {
 
   S.PC = S.Current->getFunction()->getCodeBegin();
 
+  if (LLVM_UNLIKELY(S.getContext().hasDebugger()))
+    return S.getContext().raiseDebugEvent({DebugOperation::Interpret, S, {}});
+
 #if USE_TAILCALLS
   return InterpNext(S);
 #else
@@ -3852,8 +3852,8 @@ bool Interpret(InterpState &S) {
 /// This way, we return back to this function when we see an EndSpeculation,
 /// OR (of course), when we encounter an error and one of the opcodes
 /// returns false.
-PRESERVE_NONE static bool BCP(InterpState &S, CodePtr OpPC, int32_t Offset,
-                              PrimType PT) {
+PRESERVE_NONE bool BCP(InterpState &S, CodePtr OpPC, int32_t Offset,
+                       PrimType PT) {
   // PC after reading the BCP opcode and both Offset/PT arguments.
   [[maybe_unused]] CodePtr PCBefore = S.PC;
   size_t StackSizeBefore = S.Stk.size();

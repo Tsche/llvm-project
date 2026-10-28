@@ -18,6 +18,7 @@
 #include "MemberPointer.h"
 #include "PrimType.h"
 #include "Reflect.h"
+#include <cstddef>
 
 namespace clang {
 namespace interp {
@@ -25,6 +26,7 @@ namespace interp {
 /// Stack frame storing temporaries and parameters.
 class InterpStack final {
 public:
+  using ItemHandler = void (*)(void *, unsigned, PrimType, void *, size_t);
   InterpStack() = default;
 
   /// Destroys the stack, freeing up storage.
@@ -84,6 +86,17 @@ public:
 
   /// Returns whether the stack is empty.
   bool empty() const { return StackSize == 0; }
+
+  /// Returns the primitive type of the top value, if one exists.
+  OptPrimType peekType() const {
+    if (ItemTypes.empty())
+      return std::nullopt;
+    return ItemTypes.back();
+  }
+
+  /// Visits operand-stack items from the top down. Storage is valid only for
+  /// the duration of the synchronous callback.
+  void visitItems(void *Context, ItemHandler Handler) const;
 
   /// dump the stack contents to stderr.
   void dump() const;
@@ -217,7 +230,7 @@ private:
     else if constexpr (std::is_same_v<T, Floating>)
       return PT_Float;
     else if constexpr (std::is_same_v<T, IntegralAP<true>>)
-      return PT_IntAP;
+      return PT_IntAPS;
     else if constexpr (std::is_same_v<T, IntegralAP<false>>)
       return PT_IntAP;
     else if constexpr (std::is_same_v<T, MemberPointer>)

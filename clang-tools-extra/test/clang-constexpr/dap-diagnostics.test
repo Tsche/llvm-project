@@ -1,0 +1,1 @@
+# RUN: %python %S/Inputs/dap_diagnostics.py clang-constexpr-debug %S/Inputs/dap-input.cpp

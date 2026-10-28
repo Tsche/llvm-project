@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{CSP_SOURCE}}; script-src 'nonce-{{NONCE}}';">
+  <link rel="stylesheet" href="{{STYLE_URI}}">
+</head>
+<body>
+  <div class="toolbar">
+    <span class="label">Step</span>
+    <button id="expression">Expressions</button><button id="opcode">Opcodes</button>
+    <span class="label">Show</span>
+    <button id="logical">Logical</button><button id="bytecode">Bytecode</button>
+    <label class="bytes-toggle"><input id="bytes" type="checkbox" checked> Bytes</label>
+  </div>
+  <div class="listing">
+    <table>
+      <colgroup><col id="evaluation-col"><col id="step-col"><col id="instruction-col"><col id="value-col"></colgroup>
+      <thead><tr><th>evaluation<span class="resize"></span></th><th>step<span class="resize"></span></th><th>instruction<span class="resize"></span></th><th>value</th></tr></thead>
+      <tbody id="content"></tbody>
+    </table>
+    <div id="empty">Opcode disassembly appears here when constexpr evaluation starts.</div>
+  </div>
+  <script nonce="{{NONCE}}" src="{{SCRIPT_URI}}"></script>
+</body>
+</html>

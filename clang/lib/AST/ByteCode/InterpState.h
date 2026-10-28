@@ -90,6 +90,7 @@ public:
 
     return *Alloc;
   }
+  const DynamicAllocator *getAllocatorIfPresent() const { return Alloc.get(); }
 
   /// Diagnose any dynamic allocations that haven't been freed yet.
   /// Will return \c false if there were any allocations to diagnose,

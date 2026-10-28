@@ -18,6 +18,7 @@
 
 #include "FrameAllocator.h"
 #include "InterpStack.h"
+#include "Source.h"
 #include "clang/AST/ASTContext.h"
 
 namespace clang {
@@ -29,10 +30,25 @@ class BlockExpr;
 
 namespace interp {
 class Function;
+class InterpState;
 class Program;
 class State;
 enum PrimType : uint8_t;
 struct EvalSettings;
+
+enum class DebugOperation : uint8_t {
+  Interpret,
+  EvaluationStarted,
+  EvaluationEnded,
+};
+
+struct DebugEvent {
+  DebugOperation Operation;
+  InterpState &State;
+  SourceInfo Source;
+  bool Invalid = false;
+  const APValue *Value = nullptr;
+};
 
 struct ParamOffset {
   unsigned Offset;
@@ -48,6 +64,8 @@ class EvalIDScope;
 /// Holds all information required to evaluate constexpr code in a module.
 class Context final {
 public:
+  using DebugEventHandler = bool (*)(void *, const DebugEvent &);
+
   /// Initialises the constexpr VM.
   explicit Context(ASTContext &Ctx);
 
@@ -114,6 +132,20 @@ public:
 
   /// Returns the AST context.
   ASTContext &getASTContext() const { return Ctx; }
+
+  /// Installs a synchronous debugger event handler. The caller must keep the
+  /// opaque handle alive until this context is destroyed.
+  void setDebugger(void *Data, DebugEventHandler Handler) {
+    assert(!OnDebugEvent && "constant interpreter debugger already set");
+    assert(Data && Handler);
+    DebugData = Data;
+    OnDebugEvent = Handler;
+  }
+  bool hasDebugger() const { return OnDebugEvent != nullptr; }
+  bool raiseDebugEvent(const DebugEvent &Event) const {
+    assert(OnDebugEvent);
+    return OnDebugEvent(DebugData, Event);
+  }
   /// Returns the language options.
   const LangOptions &getLangOpts() const;
   /// Returns CHAR_BIT.
@@ -213,6 +245,9 @@ private:
   FrameAllocator FrameAlloc;
   /// Constexpr program.
   std::unique_ptr<Program> P;
+  /// Optional synchronous debugger event channel.
+  void *DebugData = nullptr;
+  DebugEventHandler OnDebugEvent = nullptr;
   /// ID identifying an evaluation.
   unsigned EvalID = 0;
   /// Cached widths (in bits) of common types, for a faster classify().

@@ -273,6 +273,8 @@ enum class ArithOp { Add, Sub };
 //===----------------------------------------------------------------------===//
 
 void cleanupAfterFunctionCall(InterpState &S, const Function *Func);
+PRESERVE_NONE bool BCP(InterpState &S, CodePtr OpPC, int32_t Offset,
+                       PrimType PT);
 
 template <PrimType Name, class T = typename PrimConv<Name>::T>
 PRESERVE_NONE bool Ret(InterpState &S) {

@@ -1,0 +1,1 @@
+# RUN: %python %S/Inputs/dap_successful_static_assert.py clang-constexpr-debug %S/Inputs/dap-successful-static-assert.cpp

@@ -107,6 +107,17 @@ void InterpStack::dump() const {
   }
 }
 
+void InterpStack::visitItems(void *Context, ItemHandler Handler) const {
+  size_t Offset = 0;
+  unsigned Index = 0;
+  for (PrimType Item : llvm::reverse(ItemTypes)) {
+    Offset += align(primSize(Item));
+    TYPE_SWITCH(
+        Item, { Handler(Context, Index, Item, &peek<T>(Offset), sizeof(T)); });
+    ++Index;
+  }
+}
+
 void InterpStack::discardSlow() {
   assert(!empty());
 
