@@ -5287,8 +5287,9 @@ bool CompilerInvocation::CreateFromArgsImpl(
     Diags.Report(diag::warn_drv_fine_grained_bitfield_accesses_ignored);
   }
 
-  // Store the command-line for using in the CodeView backend.
-  if (Res.getCodeGenOpts().CodeViewCommandLine) {
+  // Store the command line for CodeView and SARIF diagnostics.
+  if (Res.getCodeGenOpts().CodeViewCommandLine ||
+      Res.getDiagnosticOpts().getFormat() == DiagnosticOptions::SARIF) {
     Res.getCodeGenOpts().Argv0 = Argv0;
     append_range(Res.getCodeGenOpts().CommandLineArgs, CommandLineArgs);
   }

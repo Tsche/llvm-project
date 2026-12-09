@@ -475,16 +475,18 @@ static bool initTargetOptions(const CompilerInstance &CI,
          Entry.Group == frontend::IncludeDirGroup::System))
       Options.MCOptions.IASSearchPaths.push_back(
           Entry.IgnoreSysRoot ? Entry.Path : HSOpts.Sysroot + Entry.Path);
-  Options.MCOptions.Argv0 = CodeGenOpts.Argv0 ? CodeGenOpts.Argv0 : "";
-  // Pass the resolved frontend inputs so flattenClangCommandLine can strip
-  // the cc1 source positional even when the driver received an absolute path
-  // (which won't match CodeGenOpts.MainFileName, that's just the basename).
-  SmallVector<StringRef, 1> InputFiles;
-  for (const auto &Input : CI.getFrontendOpts().Inputs)
-    if (Input.isFile())
-      InputFiles.push_back(Input.getFile());
-  Options.MCOptions.CommandlineArgs = flattenClangCommandLine(
-      CodeGenOpts.CommandLineArgs, CodeGenOpts.MainFileName, InputFiles);
+  if (CodeGenOpts.CodeViewCommandLine) {
+    Options.MCOptions.Argv0 = CodeGenOpts.Argv0 ? CodeGenOpts.Argv0 : "";
+    // Pass the resolved frontend inputs so flattenClangCommandLine can strip
+    // the cc1 source positional even when the driver received an absolute path
+    // (which won't match CodeGenOpts.MainFileName, that's just the basename).
+    SmallVector<StringRef, 1> InputFiles;
+    for (const auto &Input : CI.getFrontendOpts().Inputs)
+      if (Input.isFile())
+        InputFiles.push_back(Input.getFile());
+    Options.MCOptions.CommandlineArgs = flattenClangCommandLine(
+        CodeGenOpts.CommandLineArgs, CodeGenOpts.MainFileName, InputFiles);
+  }
   Options.MCOptions.AsSecureLogFile = CodeGenOpts.AsSecureLogFile;
   Options.MCOptions.PPCUseFullRegisterNames =
       CodeGenOpts.PPCUseFullRegisterNames;

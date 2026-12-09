@@ -11,20 +11,31 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Frontend/SARIFDiagnosticPrinter.h"
+#include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/Sarif.h"
 #include "clang/Frontend/DiagnosticRenderer.h"
 #include "clang/Frontend/SARIFDiagnostic.h"
 #include "clang/Lex/Lexer.h"
+#include "llvm/Support/Chrono.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace clang {
 
-SARIFDiagnosticPrinter::SARIFDiagnosticPrinter(raw_ostream &OS,
-                                               DiagnosticOptions &DiagOpts)
-    : OS(OS), DiagOpts(DiagOpts) {}
+SARIFDiagnosticPrinter::SARIFDiagnosticPrinter(
+    raw_ostream &OS, DiagnosticOptions &DiagOpts, llvm::vfs::FileSystem &VFS,
+    const CodeGenOptions *CodeGenOpts)
+    : OS(OS), DiagOpts(DiagOpts), CodeGenOpts(CodeGenOpts), VFS(VFS) {}
+
+static std::string getCurrentTimeUtc() {
+  return llvm::formatv("{0:%Y-%m-%dT%H:%M:%SZ}",
+                       llvm::sys::toUtcTime(std::time(nullptr)))
+      .str();
+}
 
 void SARIFDiagnosticPrinter::BeginSourceFile(const LangOptions &LO,
                                              const Preprocessor *PP) {
@@ -34,10 +45,26 @@ void SARIFDiagnosticPrinter::BeginSourceFile(const LangOptions &LO,
   SARIFDiag = std::make_unique<SARIFDiagnostic>(OS, LO, DiagOpts, &*Writer);
   // Initialize the SARIF object.
   Writer->createRun("clang", Prefix);
+  StartTimeUtc = getCurrentTimeUtc();
 }
 
 void SARIFDiagnosticPrinter::EndSourceFile() {
   assert(SARIFDiag && "SARIFDiagnostic has not been set.");
+  if (CodeGenOpts) {
+    std::vector<std::string> Arguments;
+    Arguments.push_back(CodeGenOpts->Argv0 ? CodeGenOpts->Argv0 : "");
+    Arguments.insert(Arguments.end(), CodeGenOpts->CommandLineArgs.begin(),
+                     CodeGenOpts->CommandLineArgs.end());
+    auto Invocation = SarifInvocation::create()
+                          .setArguments(Arguments)
+                          .setExecutionSuccessful(getNumErrors() == 0)
+                          .setStartTimeUtc(StartTimeUtc)
+                          .setEndTimeUtc(getCurrentTimeUtc());
+    if (auto CWD = VFS.getCurrentWorkingDirectory())
+      if (!CWD->empty())
+        Invocation.setWorkingDirectory(SarifDocumentWriter::fileNameToURI(*CWD));
+    Writer->createInvocation(Invocation);
+  }
   Writer->endRun();
   llvm::json::Value Value(Writer->createDocument());
   OS << llvm::formatv("\n{0:2}\n\n", Value);

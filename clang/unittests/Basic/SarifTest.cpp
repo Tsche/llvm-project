@@ -123,6 +123,68 @@ TEST_F(SarifDocumentWriterTest, canCreateDocumentWithOneRun) {
   EXPECT_EQ(*Driver->getString("language"), "en-US");
 }
 
+TEST_F(SarifDocumentWriterTest, invocationOwnsArguments) {
+  SarifDocumentWriter Writer{SourceMgr};
+  Writer.createRun("clang", "clang");
+  {
+    std::vector<std::string> Arguments{"clang", "-cc1", "-DVALUE=a b", "input.c"};
+    auto Invocation = SarifInvocation::create()
+                          .setArguments(Arguments)
+                          .setExecutionSuccessful(false)
+                          .setWorkingDirectory("file:///test")
+                          .setStartTimeUtc("2026-12-09T00:03:01Z")
+                          .setEndTimeUtc("2026-12-09T00:03:02Z");
+    Arguments[0] = "changed";
+    Writer.createInvocation(Invocation);
+  }
+  Writer.endRun();
+  llvm::json::Object Doc = Writer.createDocument();
+  const auto *Run = Doc.getArray("runs")->front().getAsObject();
+  const auto *Invocations = Run->getArray("invocations");
+  ASSERT_NE(Invocations, nullptr);
+  ASSERT_EQ(Invocations->size(), 1u);
+  const auto *Invocation = Invocations->front().getAsObject();
+  ASSERT_NE(Invocation, nullptr);
+  EXPECT_EQ(Invocation->getBoolean("executionSuccessful"), false);
+  const auto *Arguments = Invocation->getArray("arguments");
+  ASSERT_NE(Arguments, nullptr);
+  ASSERT_EQ(Arguments->size(), 4u);
+  EXPECT_EQ((*Arguments)[0].getAsString(), "clang");
+  EXPECT_EQ((*Arguments)[1].getAsString(), "-cc1");
+  EXPECT_EQ((*Arguments)[2].getAsString(), "-DVALUE=a b");
+  EXPECT_EQ((*Arguments)[3].getAsString(), "input.c");
+  EXPECT_EQ(Invocation->getObject("workingDirectory")->getString("uri"),
+            "file:///test");
+  EXPECT_EQ(Invocation->getString("startTimeUtc"), "2026-12-09T00:03:01Z");
+  EXPECT_EQ(Invocation->getString("endTimeUtc"), "2026-12-09T00:03:02Z");
+}
+
+TEST_F(SarifDocumentWriterTest, invocationDefaultsAndMultipleInvocations) {
+  SarifDocumentWriter Writer{SourceMgr};
+  Writer.createRun("clang", "clang");
+  Writer.createInvocation(SarifInvocation::create());
+  Writer.createInvocation(
+      SarifInvocation::create().setExecutionSuccessful(true));
+  Writer.endRun();
+
+  llvm::json::Object Doc = Writer.createDocument();
+  const auto *Run = Doc.getArray("runs")->front().getAsObject();
+  const auto *Invocations = Run->getArray("invocations");
+  ASSERT_NE(Invocations, nullptr);
+  ASSERT_EQ(Invocations->size(), 2u);
+  const auto *Invocation = Invocations->front().getAsObject();
+  ASSERT_NE(Invocation, nullptr);
+  const auto *Arguments = Invocation->getArray("arguments");
+  ASSERT_NE(Arguments, nullptr);
+  EXPECT_TRUE(Arguments->empty());
+  EXPECT_EQ(Invocation->getBoolean("executionSuccessful"), false);
+  EXPECT_EQ(Invocation->get("startTimeUtc"), nullptr);
+  EXPECT_EQ(Invocation->get("endTimeUtc"), nullptr);
+  EXPECT_EQ(Invocation->get("workingDirectory"), nullptr);
+  EXPECT_EQ(Invocations->back().getAsObject()->getBoolean("executionSuccessful"),
+            true);
+}
+
 TEST_F(SarifDocumentWriterTest, addingResultsWillCrashIfThereIsNoRun) {
 #if defined(NDEBUG) || !GTEST_HAS_DEATH_TEST
   GTEST_SKIP() << "This death test is only available for debug builds.";

@@ -44,6 +44,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace clang {
 
@@ -239,6 +240,49 @@ public:
     assert(TheRank >= 0.0f && "Rule rank cannot be smaller than 0.0");
     assert(TheRank <= 100.0f && "Rule rank cannot be larger than 100.0");
     Rank = TheRank;
+    return *this;
+  }
+};
+
+/// A SARIF invocation describing a single execution of the analysis tool.
+/// Arguments and optional timestamps and working-directory URI are owned.
+class SarifInvocation {
+  friend class clang::SarifDocumentWriter;
+
+  std::vector<std::string> Arguments;
+  std::string StartTimeUtc;
+  std::string EndTimeUtc;
+  bool ExecutionSuccessful = false;
+  std::optional<detail::SarifArtifactLocation> WorkingDirectory;
+
+  SarifInvocation() = default;
+
+public:
+  static SarifInvocation create() { return {}; }
+
+  /// Set the complete argument list, including the executable as argv[0].
+  SarifInvocation setArguments(llvm::ArrayRef<std::string> Args) {
+    Arguments.assign(Args.begin(), Args.end());
+    return *this;
+  }
+
+  SarifInvocation setStartTimeUtc(llvm::StringRef Timestamp) {
+    StartTimeUtc = Timestamp.str();
+    return *this;
+  }
+
+  SarifInvocation setEndTimeUtc(llvm::StringRef Timestamp) {
+    EndTimeUtc = Timestamp.str();
+    return *this;
+  }
+
+  SarifInvocation setExecutionSuccessful(bool Success) {
+    ExecutionSuccessful = Success;
+    return *this;
+  }
+
+  SarifInvocation setWorkingDirectory(llvm::StringRef URI) {
+    WorkingDirectory = detail::SarifArtifactLocation::create(URI);
     return *this;
   }
 };
@@ -498,6 +542,13 @@ public:
   /// There must be a run associated with the document, failing to do so will
   /// cause undefined behaviour.
   size_t createRule(const SarifRule &Rule);
+
+  /// Create a tool invocation for the current run and return it for customization.
+  ///
+  /// \pre
+  /// There must be a run associated with the document, failing to do so will
+  /// cause undefined behaviour.
+  llvm::json::Object &createInvocation(const SarifInvocation &Invocation);
 
   /// Append a new result to the currently in-flight run.
   ///

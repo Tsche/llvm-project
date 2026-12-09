@@ -21,7 +21,14 @@
 #include "llvm/ADT/StringRef.h"
 #include <memory>
 
+namespace llvm {
+namespace vfs {
+class FileSystem;
+}
+}
+
 namespace clang {
+class CodeGenOptions;
 class DiagnosticOptions;
 class LangOptions;
 class SARIFDiagnostic;
@@ -29,7 +36,10 @@ class SarifDocumentWriter;
 
 class SARIFDiagnosticPrinter : public DiagnosticConsumer {
 public:
-  SARIFDiagnosticPrinter(raw_ostream &OS, DiagnosticOptions &DiagOpts);
+  /// VFS and, if provided, CodeGenOpts must outlive source-file diagnostics.
+  SARIFDiagnosticPrinter(raw_ostream &OS, DiagnosticOptions &DiagOpts,
+                         llvm::vfs::FileSystem &VFS,
+                         const CodeGenOptions *CodeGenOpts = nullptr);
   ~SARIFDiagnosticPrinter() = default;
 
   SARIFDiagnosticPrinter &operator=(const SARIFDiagnosticPrinter &&) = delete;
@@ -61,6 +71,10 @@ public:
 private:
   raw_ostream &OS;
   DiagnosticOptions &DiagOpts;
+  const CodeGenOptions *CodeGenOpts;
+  llvm::vfs::FileSystem &VFS;
+
+  std::string StartTimeUtc;
 
   /// Handle to the currently active SARIF diagnostic emitter.
   std::unique_ptr<SARIFDiagnostic> SARIFDiag;

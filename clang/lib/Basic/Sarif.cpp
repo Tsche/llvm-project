@@ -393,6 +393,29 @@ size_t SarifDocumentWriter::createRule(const SarifRule &Rule) {
   return Ret;
 }
 
+json::Object &SarifDocumentWriter::createInvocation(
+    const SarifInvocation &Invocation) {
+  json::Object &Run = getCurrentRun();
+  if (!Run.getArray("invocations"))
+    Run["invocations"] = json::Array{};
+  json::Array Args;
+  for (const std::string &Arg : Invocation.Arguments)
+    Args.push_back(Arg);
+  json::Object Object{
+      {"arguments", std::move(Args)},
+      {"executionSuccessful", Invocation.ExecutionSuccessful}};
+  if (!Invocation.StartTimeUtc.empty())
+    Object["startTimeUtc"] = Invocation.StartTimeUtc;
+  if (!Invocation.EndTimeUtc.empty())
+    Object["endTimeUtc"] = Invocation.EndTimeUtc;
+  if (Invocation.WorkingDirectory)
+    Object["workingDirectory"] =
+        json::Object{{"uri", Invocation.WorkingDirectory->URI}};
+  auto &Invocations = *Run.getArray("invocations");
+  Invocations.push_back(std::move(Object));
+  return *Invocations.back().getAsObject();
+}
+
 void SarifDocumentWriter::appendResult(const SarifResult &Result) {
   size_t RuleIdx = Result.RuleIdx;
   assert(RuleIdx < CurrentRules.size() &&
