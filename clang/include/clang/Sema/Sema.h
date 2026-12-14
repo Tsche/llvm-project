@@ -11604,7 +11604,8 @@ public:
                              unsigned NumInputs, IdentifierInfo **Names,
                              MultiExprArg Constraints, MultiExprArg Exprs,
                              Expr *AsmString, MultiExprArg Clobbers,
-                             unsigned NumLabels, SourceLocation RParenLoc);
+                             unsigned NumLabels, SourceLocation RParenLoc,
+                             bool IsLLVMIR = false);
 
   void FillInlineAsmIdentifierInfo(Expr *Res,
                                    llvm::InlineAsmIdentifierInfo &Info);

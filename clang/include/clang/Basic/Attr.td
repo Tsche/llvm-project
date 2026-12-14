@@ -5692,3 +5692,11 @@ def Personality : InheritableAttr {
   let Subjects = SubjectList<[Function]>;
   let Documentation = [PersonalityDocs];
 }
+
+// LLVM IR embedded in a GNU asm statement.
+def LLVMIR : StmtAttr {
+  let Spellings = [CXX11<"clang", "llvm_ir">, C23<"clang", "llvm_ir">];
+  // Sema checks that the statement is GNU asm.
+  let Subjects = SubjectList<[Stmt], ErrorDiag, "statements">;
+  let Documentation = [LLVMIRDocs];
+}

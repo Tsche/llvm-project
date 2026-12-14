@@ -7891,7 +7891,7 @@ private:
   ///         asm-clobbers ',' asm-string-literal
   /// \endverbatim
   ///
-  StmtResult ParseAsmStatement(bool &msAsm);
+  StmtResult ParseAsmStatement(bool &msAsm, bool IsLLVMIR = false);
 
   /// ParseMicrosoftAsmStatement. When -fms-extensions/-fasm-blocks is enabled,
   /// this routine is called to collect the tokens for an MS asm statement.

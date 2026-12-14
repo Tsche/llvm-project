@@ -668,7 +668,7 @@ bool Parser::parseGNUAsmQualifierListOpt(GNUAsmQualifiers &AQ) {
   return false;
 }
 
-StmtResult Parser::ParseAsmStatement(bool &msAsm) {
+StmtResult Parser::ParseAsmStatement(bool &msAsm, bool IsLLVMIR) {
   assert(Tok.is(tok::kw_asm) && "Not an asm stmt");
   SourceLocation AsmLoc = ConsumeToken();
 
@@ -712,10 +712,11 @@ StmtResult Parser::ParseAsmStatement(bool &msAsm) {
   if (Tok.is(tok::r_paren)) {
     // We have a simple asm expression like 'asm("foo")'.
     T.consumeClose();
-    return Actions.ActOnGCCAsmStmt(
-        AsmLoc, /*isSimple*/ true, GAQ.isVolatile(),
-        /*NumOutputs*/ 0, /*NumInputs*/ 0, nullptr, Constraints, Exprs,
-        AsmString.get(), Clobbers, /*NumLabels*/ 0, T.getCloseLocation());
+    return Actions.ActOnGCCAsmStmt(AsmLoc, /*isSimple*/ true, GAQ.isVolatile(),
+                                   /*NumOutputs*/ 0, /*NumInputs*/ 0, nullptr,
+                                   Constraints, Exprs, AsmString.get(),
+                                   Clobbers, /*NumLabels*/ 0,
+                                   T.getCloseLocation(), IsLLVMIR);
   }
 
   // Parse Outputs, if present.
@@ -815,7 +816,7 @@ StmtResult Parser::ParseAsmStatement(bool &msAsm) {
   return Actions.ActOnGCCAsmStmt(AsmLoc, false, GAQ.isVolatile(), NumOutputs,
                                  NumInputs, Names.data(), Constraints, Exprs,
                                  AsmString.get(), Clobbers, NumLabels,
-                                 T.getCloseLocation());
+                                 T.getCloseLocation(), IsLLVMIR);
 }
 
 bool Parser::ParseAsmOperandsOpt(SmallVectorImpl<IdentifierInfo *> &Names,

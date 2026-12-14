@@ -308,8 +308,8 @@ StmtResult Sema::ActOnGCCAsmStmt(SourceLocation AsmLoc, bool IsSimple,
                                  unsigned NumInputs, IdentifierInfo **Names,
                                  MultiExprArg constraints, MultiExprArg Exprs,
                                  Expr *asmString, MultiExprArg clobbers,
-                                 unsigned NumLabels,
-                                 SourceLocation RParenLoc) {
+                                 unsigned NumLabels, SourceLocation RParenLoc,
+                                 bool IsLLVMIR) {
   unsigned NumClobbers = clobbers.size();
 
   SmallVector<TargetInfo::ConstraintInfo, 4> OutputConstraintInfos;
@@ -594,7 +594,8 @@ StmtResult Sema::ActOnGCCAsmStmt(SourceLocation AsmLoc, bool IsSimple,
 
   SmallVector<GCCAsmStmt::AsmStringPiece, 8> Pieces;
   unsigned DiagOffs;
-  if (unsigned DiagID = NS->AnalyzeAsmString(Pieces, Context, DiagOffs)) {
+  if (unsigned DiagID =
+          NS->AnalyzeAsmString(Pieces, Context, DiagOffs, IsLLVMIR)) {
     targetDiag(GetLocation(asmString, DiagOffs), DiagID)
         << asmString->getSourceRange();
     return NS;
@@ -611,6 +612,13 @@ StmtResult Sema::ActOnGCCAsmStmt(SourceLocation AsmLoc, bool IsSimple,
     // Labels are the last in the Exprs list.
     if (NS->isAsmGoto() && ConstraintIdx >= NumOperands)
       continue;
+    if (IsLLVMIR) {
+      if (char Modifier = Piece.getModifier();
+          Modifier && Modifier != 'c' && Modifier != 'n')
+        targetDiag(Piece.getRange().getBegin(), diag::err_llvm_ir_asm)
+            << "only the c and n operand modifiers are supported";
+      continue;
+    }
     // Look for the (ConstraintIdx - NumOperands + 1)th constraint with
     // modifier '+'.
     if (ConstraintIdx >= NumOperands) {

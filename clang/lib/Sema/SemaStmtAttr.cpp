@@ -357,6 +357,19 @@ static Attr *handleCXXAssumeAttr(Sema &S, Stmt *St, const ParsedAttr &A,
   return ::new (S.Context) CXXAssumeAttr(S.Context, A, Res.get());
 }
 
+static Attr *handleLLVMIRAttr(Sema &S, Stmt *St, const ParsedAttr &A) {
+  auto Reject = [&](StringRef Reason) -> Attr * {
+    S.Diag(A.getLoc(), diag::err_llvm_ir_asm) << Reason;
+    return nullptr;
+  };
+  const auto *Asm = dyn_cast<GCCAsmStmt>(St);
+  if (!Asm)
+    return Reject("attribute requires a GNU asm statement");
+  if (Asm->isAsmGoto())
+    return Reject("asm goto is not supported");
+  return ::new (S.Context) LLVMIRAttr(S.Context, A);
+}
+
 static Attr *handleMustTailAttr(Sema &S, Stmt *St, const ParsedAttr &A,
                                 SourceRange Range) {
   // Validation is in Sema::ActOnAttributedStmt().
@@ -778,6 +791,8 @@ static Attr *ProcessStmtAttribute(Sema &S, Stmt *St, const ParsedAttr &A,
     return nullptr;
 
   switch (A.getKind()) {
+  case ParsedAttr::AT_LLVMIR:
+    return handleLLVMIRAttr(S, St, A);
   case ParsedAttr::AT_AlwaysInline:
     return handleAlwaysInlineAttr(S, St, A, Range);
   case ParsedAttr::AT_CXXAssume:

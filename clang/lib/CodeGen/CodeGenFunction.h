@@ -3795,7 +3795,7 @@ public:
   void EmitBPFRelocatedCaseStmt(const CaseStmt &S,
                                 ArrayRef<const Attr *> Attrs);
   void EmitDeferStmt(const DeferStmt &S);
-  void EmitAsmStmt(const AsmStmt &S);
+  void EmitAsmStmt(const AsmStmt &S, ArrayRef<const Attr *> Attrs);
 
   const BreakContinue *GetDestForLoopControlStmt(const LoopControlStmt &S);
 

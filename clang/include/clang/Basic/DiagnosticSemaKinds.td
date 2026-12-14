@@ -14722,4 +14722,5 @@ def err_cuda_device_kernel_launch_not_supported
 def err_cuda_device_kernel_launch_require_rdc
     : Error<"kernel launch from __device__ or __global__ function requires "
             "relocatable device code (i.e. requires -fgpu-rdc)">;
+def err_llvm_ir_asm : Error<"invalid llvm_ir statement: %0">;
 } // end of sema component.

@@ -494,6 +494,9 @@ private:
   /// otherwise be optimized out.
   std::vector<llvm::WeakTrackingVH> LLVMUsed;
   std::vector<llvm::WeakTrackingVH> LLVMCompilerUsed;
+  // Verify parsed IR after all function bodies and debug info are complete.
+  SmallVector<std::pair<llvm::WeakTrackingVH, SourceLocation>, 4>
+      LLVMIRFunctions;
 
   /// Store the list of global constructors and their respective priorities to
   /// be emitted when the translation unit is complete.
@@ -1466,6 +1469,9 @@ public:
 
   /// Emit a general error that something can't be done.
   void Error(SourceLocation loc, StringRef error);
+
+  /// Record a function containing textual IR for deferred verification.
+  void recordLLVMIRFunction(llvm::Function *Fn, SourceLocation Loc);
 
   /// Print out an error that codegen doesn't support the specified stmt yet.
   void ErrorUnsupported(const Stmt *S, const char *Type);

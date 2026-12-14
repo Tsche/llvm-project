@@ -667,8 +667,9 @@ int GCCAsmStmt::getNamedOperand(StringRef SymbolicName) const {
 /// AnalyzeAsmString - Analyze the asm string of the current asm, decomposing
 /// it into pieces.  If the asm string is erroneous, emit errors and return
 /// true, otherwise return false.
-unsigned GCCAsmStmt::AnalyzeAsmString(SmallVectorImpl<AsmStringPiece>&Pieces,
-                                const ASTContext &C, unsigned &DiagOffs) const {
+unsigned GCCAsmStmt::AnalyzeAsmString(SmallVectorImpl<AsmStringPiece> &Pieces,
+                                      const ASTContext &C, unsigned &DiagOffs,
+                                      bool IsLLVMIR) const {
 
   std::string Str = getAsmString();
   const char *StrStart = Str.data();
@@ -697,7 +698,7 @@ unsigned GCCAsmStmt::AnalyzeAsmString(SmallVectorImpl<AsmStringPiece>&Pieces,
   // asm string.
   std::string CurStringPiece;
 
-  bool HasVariants = !C.getTargetInfo().hasNoAsmVariants();
+  bool HasVariants = !IsLLVMIR && !C.getTargetInfo().hasNoAsmVariants();
 
   unsigned LastAsmStringToken = 0;
   unsigned LastAsmStringOffset = 0;

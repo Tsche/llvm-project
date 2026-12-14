@@ -32,12 +32,18 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/Assumptions.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/ValueSymbolTable.h"
 #include "llvm/Support/SaveAndRestore.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <optional>
 
 using namespace clang;
@@ -165,7 +171,9 @@ void CodeGenFunction::EmitStmt(const Stmt *S, ArrayRef<const Attr *> Attrs) {
 
   case Stmt::SwitchStmtClass:  EmitSwitchStmt(cast<SwitchStmt>(*S));      break;
   case Stmt::GCCAsmStmtClass:  // Intentional fall-through.
-  case Stmt::MSAsmStmtClass:   EmitAsmStmt(cast<AsmStmt>(*S));            break;
+  case Stmt::MSAsmStmtClass:
+    EmitAsmStmt(cast<AsmStmt>(*S), Attrs);
+    break;
   case Stmt::CoroutineBodyStmtClass:
     EmitCoroutineBody(cast<CoroutineBodyStmt>(*S));
     break;
@@ -2763,6 +2771,7 @@ class AsmConstraintsInfo {
   CodeGenModule &CGM; // Per-module state.
   const AsmStmt &S;
   CGBuilderTy &Builder;
+  bool IsLLVMIR;
 
   // The final asm string.
   std::string AsmString;
@@ -2824,6 +2833,7 @@ class AsmConstraintsInfo {
                          bool HasUnwindClobber, bool NoMerge, bool NoConvergent,
                          std::vector<llvm::Value *> &RegResults);
   void EmitAsmStores(const llvm::ArrayRef<llvm::Value *> RegResults);
+  void EmitLLVMIR(bool HasUnwindClobber);
 
   void EmitHipStdParUnsupportedAsm() {
     constexpr auto Name = "__ASM__hipstdpar_unsupported";
@@ -2850,21 +2860,25 @@ class AsmConstraintsInfo {
   }
 
 public:
-  AsmConstraintsInfo(CodeGenFunction &CGF, const AsmStmt &S)
-      : CGF(CGF), CGM(CGF.CGM), S(S), Builder(CGF.Builder),
-        AsmString(S.generateAsmString(CGF.getContext())) {}
+  AsmConstraintsInfo(CodeGenFunction &CGF, const AsmStmt &S,
+                     bool IsLLVMIR = false)
+      : CGF(CGF), CGM(CGF.CGM), S(S), Builder(CGF.Builder), IsLLVMIR(IsLLVMIR),
+        AsmString(IsLLVMIR ? "" : S.generateAsmString(CGF.getContext())) {}
 
   void EmitAsmStmt();
 };
 
 } // namespace clang
 
-void CodeGenFunction::EmitAsmStmt(const AsmStmt &S) {
+void CodeGenFunction::EmitAsmStmt(const AsmStmt &S,
+                                  ArrayRef<const Attr *> Attrs) {
   // Pop all cleanup blocks at the end of the asm statement.
   CodeGenFunction::RunCleanupsScope Cleanups(*this);
 
   // Get all the output and input constraints together.
-  AsmConstraintsInfo AsmInfo(*this, S);
+  bool IsLLVMIR =
+      llvm::any_of(Attrs, [](const Attr *A) { return isa<LLVMIRAttr>(A); });
+  AsmConstraintsInfo AsmInfo(*this, S, IsLLVMIR);
   AsmInfo.EmitAsmStmt();
 }
 
@@ -2889,6 +2903,9 @@ void AsmConstraintsInfo::EmitAsmStmt() {
   bool HasUnwindClobber = HandleClobbers();
   assert(!(HasUnwindClobber && IsGCCAsmGoto) &&
          "unwind clobber can't be used with asm goto");
+
+  if (IsLLVMIR)
+    return EmitLLVMIR(HasUnwindClobber);
 
   // Add machine specific clobbers
   std::string_view MachineClobbers = getTarget().getClobbers();
@@ -2987,6 +3004,251 @@ void AsmConstraintsInfo::EmitAsmStmt() {
       EmitAsmStores(CBRRegResults[Succ]);
     }
   }
+}
+
+// Parse with placeholder arguments and append the resulting instructions to the
+// current function. The parser owns the fragment's local name scope.
+void AsmConstraintsInfo::EmitLLVMIR(bool HasUnwindClobber) {
+  auto Reject = [&](const Twine &Reason) {
+    CGM.Error(S.getAsmLoc(),
+              (Twine("invalid llvm_ir statement: ") + Reason).str());
+  };
+  SmallVector<std::string, 8> Operands;
+  SmallVector<unsigned, 4> Inputs, Outputs;
+  std::string Clobbers;
+  unsigned InputNo = 0;
+  for (const auto &Info : llvm::InlineAsm::ParseConstraints(Constraints)) {
+    if (Info.Type == llvm::InlineAsm::isClobber) {
+      for (const std::string &Code : Info.Codes) {
+        if (!Clobbers.empty())
+          Clobbers += ',';
+        Clobbers += '~' + Code;
+      }
+      continue;
+    }
+    unsigned N = Operands.size();
+    std::string Name = "__clang_operand" + llvm::utostr(N);
+    Operands.push_back('%' + Name);
+    if (Info.hasArg()) {
+      llvm::Value *Arg = Args[Inputs.size()];
+      Inputs.push_back(N);
+      bool IsImmediate = false;
+      if (Info.Type == llvm::InlineAsm::isInput &&
+          InputNo < InputConstraintInfos.size()) {
+        const auto &Input = InputConstraintInfos[InputNo++];
+        IsImmediate = !Input.allowsRegister() && !Input.allowsMemory() &&
+                      !Input.hasTiedOperand();
+      }
+      if (auto *C = dyn_cast<llvm::Constant>(Arg);
+          IsImmediate && C &&
+          !isa<llvm::GlobalValue, llvm::ConstantExpr, llvm::BlockAddress>(C)) {
+        Operands.back().clear();
+        llvm::raw_string_ostream OS(Operands.back());
+        C->printAsOperand(OS, false);
+      }
+    } else {
+      Outputs.push_back(N);
+    }
+  }
+  // The parser requires a complete function. Its arguments are placeholders,
+  // replaced by the already lowered asm inputs before moving the body into
+  // CurFn.
+  llvm::Module Parsed("llvm_ir", getLLVMContext());
+  Parsed.setDataLayout(CGM.getModule().getDataLayout());
+  Parsed.setTargetTriple(CGM.getModule().getTargetTriple());
+  llvm::ValueToValueMapTy Map;
+  for (llvm::GlobalValue &GV : CGM.getModule().global_values()) {
+    llvm::GlobalValue *Decl;
+    if (auto *Ty = dyn_cast<llvm::FunctionType>(GV.getValueType()))
+      Decl =
+          llvm::Function::Create(Ty, llvm::GlobalValue::ExternalLinkage,
+                                 GV.getAddressSpace(), GV.getName(), &Parsed);
+    else
+      Decl = new llvm::GlobalVariable(
+          Parsed, GV.getValueType(), false, llvm::GlobalValue::ExternalLinkage,
+          nullptr, GV.getName(), nullptr, llvm::GlobalVariable::NotThreadLocal,
+          GV.getAddressSpace());
+    Map[Decl] = &GV;
+  }
+  std::string Name = "__clang_llvm_ir";
+  while (Parsed.getNamedValue(Name))
+    Name += '_';
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  OS << "define " << *CGF.CurFn->getReturnType() << " @" << Name << '(';
+  for (unsigned I = 0; I != Args.size(); ++I) {
+    if (I)
+      OS << ", ";
+    OS << *Args[I]->getType() << " %__clang_operand" << Inputs[I];
+  }
+  OS << ')';
+  if (CGF.CurFn->hasPersonalityFn()) {
+    OS << " personality ptr ";
+    CGF.CurFn->getPersonalityFn()->printAsOperand(OS, false);
+  }
+  OS << " {\n";
+  SmallVector<GCCAsmStmt::AsmStringPiece, 8> Pieces;
+  unsigned Offset;
+  if (cast<GCCAsmStmt>(S).AnalyzeAsmString(Pieces, getContext(), Offset, true))
+    return;
+  for (const auto &Piece : Pieces) {
+    if (Piece.isString()) {
+      StringRef Str = Piece.getString();
+      while (!Str.empty()) {
+        if (Str.consume_front("$$"))
+          OS << '$';
+        else if (Str.consume_front("${:uid}"))
+          OS << '0';
+        else {
+          OS << Str.front();
+          Str = Str.drop_front();
+        }
+      }
+    } else if (Piece.getModifier() == 'n') {
+      auto It = llvm::find(Inputs, Piece.getOperandNo());
+      auto *C = It == Inputs.end()
+                    ? nullptr
+                    : dyn_cast<llvm::ConstantInt>(Args[It - Inputs.begin()]);
+      if (!C)
+        return Reject("the n modifier requires an integer constant input");
+      llvm::ConstantInt::get(getLLVMContext(), -C->getValue())
+          ->printAsOperand(OS, false);
+    } else {
+      OS << Operands[Piece.getOperandNo()];
+    }
+  }
+  auto EmitBarrier = [&] {
+    auto *Barrier = llvm::InlineAsm::get(
+        llvm::FunctionType::get(CGF.VoidTy, false), "", Clobbers, true);
+    auto *Marker =
+        Builder.CreateCall(Barrier, {}, CGF.getBundlesForFunclet(Barrier));
+    Marker->setDoesNotThrow();
+    if (ReadNone)
+      Marker->setDoesNotAccessMemory();
+  };
+  llvm::BasicBlock *Unwind = HasUnwindClobber ? CGF.getInvokeDest() : nullptr;
+  if (S.isVolatile() || !S.getNumOutputs() || !Clobbers.empty())
+    EmitBarrier();
+  OS << "\nret " << *CGF.CurFn->getReturnType();
+  if (!CGF.CurFn->getReturnType()->isVoidTy())
+    OS << " poison";
+  OS << "\n}\n";
+  llvm::SMDiagnostic Error;
+  // LLVM's textual parser requires names, independently of Clang's choice to
+  // retain names in the emitted module. Only parsing needs names enabled.
+  bool DiscardNames = getLLVMContext().shouldDiscardValueNames();
+  getLLVMContext().setDiscardValueNames(false);
+  bool Failed = llvm::parseAssemblyInto(llvm::MemoryBufferRef(Text, "llvm_ir"),
+                                        &Parsed, nullptr, Error);
+  getLLVMContext().setDiscardValueNames(DiscardNames);
+  if (Failed)
+    return Reject(Error.getMessage());
+  llvm::Function *Body = Parsed.getFunction(Name);
+  if (!Body || Body->arg_size() != Args.size() || !Body->use_empty())
+    return Reject("template must contain only an instruction fragment");
+  for (llvm::GlobalValue &GV : Parsed.global_values()) {
+    if (&GV == Body)
+      continue;
+    auto *Fn = dyn_cast<llvm::Function>(&GV);
+    if (!GV.isDeclaration() || (!Map.count(&GV) && (!Fn || !Fn->isIntrinsic())))
+      return Reject("template may not define module-level entities");
+    if (!Map.count(&GV)) {
+      auto Callee = CGM.getModule().getOrInsertFunction(Fn->getName(),
+                                                        Fn->getFunctionType());
+      Map[&GV] = Callee.getCallee();
+      if (auto *Decl = dyn_cast<llvm::Function>(Callee.getCallee()))
+        Decl->setAttributes(Fn->getAttributes());
+    }
+  }
+  for (unsigned I = 0; I != Args.size(); ++I) {
+    if (Body->getArg(I)->getType() != Args[I]->getType())
+      return Reject("input operand has an incompatible LLVM type");
+    Map[Body->getArg(I)] = Args[I];
+  }
+  // A preceding explicit terminator makes the parser put our synthetic return
+  // in a new, unreachable block. Otherwise it marks the fallthrough position.
+  llvm::BasicBlock *Exit = &Body->back();
+  if (Exit != &Body->getEntryBlock() && Exit->size() == 1 &&
+      llvm::pred_empty(Exit)) {
+    Exit->eraseFromParent();
+    Exit = nullptr;
+  }
+  std::vector<llvm::Value *> Results;
+  for (unsigned I = 0; Exit && I != Outputs.size(); ++I) {
+    llvm::Value *V =
+        Body->getValueSymbolTable()->lookup(Operands[Outputs[I]].substr(1));
+    if (!V || V->getType() != ResultRegTypes[I])
+      return Reject(
+          "output operand must be defined with the expected LLVM type");
+    Results.push_back(V);
+  }
+  if (Exit)
+    Exit->back().eraseFromParent();
+  SmallVector<llvm::Instruction *, 16> Instructions;
+  for (llvm::BasicBlock &BB : *Body) {
+    if (DiscardNames)
+      BB.setName("");
+    for (llvm::Instruction &I : BB) {
+      llvm::RemapInstruction(&I, Map,
+                             llvm::RF_IgnoreMissingLocals |
+                                 llvm::RF_NoModuleLevelChanges);
+      if (DiscardNames)
+        I.setName("");
+      Instructions.push_back(&I);
+    }
+  }
+  for (llvm::Value *&V : Results)
+    if (llvm::Value *Mapped = Map.lookup(V))
+      V = Mapped;
+  auto *Entry = &Body->getEntryBlock();
+  auto *InsertAt = Builder.GetInsertBlock();
+  Entry->replaceAllUsesWith(InsertAt);
+  InsertAt->splice(InsertAt->end(), Entry);
+  if (Exit == Entry)
+    Exit = InsertAt;
+  Entry->eraseFromParent();
+  CGF.CurFn->splice(CGF.CurFn->end(), Body);
+  llvm::DebugLoc Loc = Builder.getCurrentDebugLocation();
+  if (Exit) {
+    Builder.SetInsertPoint(Exit);
+    if (!Clobbers.empty())
+      EmitBarrier();
+    EmitAsmStores(Results);
+    auto *Continue = CGF.createBasicBlock("llvm_ir.cont");
+    CGF.EmitBranch(Continue);
+    CGF.EmitBlock(Continue);
+  } else {
+    Builder.ClearInsertionPoint();
+  }
+  for (llvm::Instruction *I : Instructions) {
+    if (!I->getDebugLoc())
+      I->setDebugLoc(Loc);
+    auto *Call = dyn_cast<llvm::CallBase>(I);
+    if (!Call)
+      continue;
+    auto Bundles = CGF.getBundlesForFunclet(Call->getCalledOperand());
+    if (!Bundles.empty() &&
+        !Call->getOperandBundle(llvm::LLVMContext::OB_funclet)) {
+      auto *WithBundle = llvm::CallBase::addOperandBundle(
+          Call, llvm::LLVMContext::OB_funclet, Bundles.front(),
+          Call->getIterator());
+      WithBundle->takeName(Call);
+      Call->replaceAllUsesWith(WithBundle);
+      Call->eraseFromParent();
+      Call = WithBundle;
+    }
+    if (auto *CI = dyn_cast<llvm::CallInst>(Call)) {
+      if (!HasUnwindClobber)
+        CI->setDoesNotThrow();
+      else if (Unwind && !CI->doesNotThrow()) {
+        if (CI->isMustTailCall())
+          return Reject(
+              "musttail call cannot unwind through surrounding cleanups");
+        llvm::changeToInvokeAndSplitBasicBlock(CI, Unwind);
+      }
+    }
+  }
+  CGM.recordLLVMIRFunction(CGF.CurFn, S.getAsmLoc());
 }
 
 /// Gather and validate the output and input constraints for the given inline

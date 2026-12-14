@@ -68,6 +68,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ProfileSummary.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/ProfileData/SampleProf.h"
 #include "llvm/Support/ARMBuildAttributes.h"
@@ -1120,6 +1121,7 @@ void CodeGenModule::clear() {
   DeferredDeclsToEmit.clear();
   EmittedDeferredDecls.clear();
   DeferredAnnotations.clear();
+  LLVMIRFunctions.clear();
   if (OpenMPRuntime)
     OpenMPRuntime->clear();
 }
@@ -2015,6 +2017,22 @@ void CodeGenModule::Release() {
   if (CGDebugInfo *DI = getModuleDebugInfo())
     DI->finalize();
 
+  if (!Diags.hasErrorOccurred()) {
+    for (const auto &Entry : LLVMIRFunctions) {
+      llvm::Value *V = Entry.first;
+      auto *Fn = dyn_cast_or_null<llvm::Function>(V);
+      if (!Fn || Fn->isDeclaration())
+        continue;
+      std::string Message;
+      llvm::raw_string_ostream OS(Message);
+      if (llvm::verifyFunction(*Fn, &OS))
+        Error(Entry.second,
+              (Twine("invalid llvm_ir statement: ") + OS.str()).str());
+    }
+  }
+
+  LLVMIRFunctions.clear();
+
   if (getCodeGenOpts().EmitVersionIdentMetadata)
     EmitVersionIdentMetadata();
 
@@ -2275,6 +2293,13 @@ void CodeGenModule::DecorateInstructionWithInvariantGroup(
     llvm::Instruction *I, const CXXRecordDecl *RD) {
   I->setMetadata(llvm::LLVMContext::MD_invariant_group,
                  llvm::MDNode::get(getLLVMContext(), {}));
+}
+
+void CodeGenModule::recordLLVMIRFunction(llvm::Function *Fn,
+                                         SourceLocation Loc) {
+  if (llvm::none_of(LLVMIRFunctions,
+                    [&](const auto &Entry) { return Entry.first == Fn; }))
+    LLVMIRFunctions.emplace_back(Fn, Loc);
 }
 
 void CodeGenModule::Error(SourceLocation loc, StringRef message) {

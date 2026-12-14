@@ -865,6 +865,9 @@ public:
   ExprResult TransformUnresolvedLookupExpr(UnresolvedLookupExpr *E,
                                            bool IsAddressOfOperand);
 
+  LLVM_ATTRIBUTE_NOINLINE
+  StmtResult TransformGCCAsmStmtImpl(GCCAsmStmt *S, bool IsLLVMIR);
+
   StmtResult TransformOMPExecutableDirective(OMPExecutableDirective *S);
 
   StmtResult TransformOMPInformationalDirective(OMPExecutableDirective *S);
@@ -1552,11 +1555,11 @@ public:
                                unsigned NumInputs, IdentifierInfo **Names,
                                MultiExprArg Constraints, MultiExprArg Exprs,
                                Expr *AsmString, MultiExprArg Clobbers,
-                               unsigned NumLabels,
-                               SourceLocation RParenLoc) {
-    return getSema().ActOnGCCAsmStmt(AsmLoc, IsSimple, IsVolatile, NumOutputs,
-                                     NumInputs, Names, Constraints, Exprs,
-                                     AsmString, Clobbers, NumLabels, RParenLoc);
+                               unsigned NumLabels, SourceLocation RParenLoc,
+                               bool IsLLVMIR = false) {
+    return getSema().ActOnGCCAsmStmt(
+        AsmLoc, IsSimple, IsVolatile, NumOutputs, NumInputs, Names, Constraints,
+        Exprs, AsmString, Clobbers, NumLabels, RParenLoc, IsLLVMIR);
   }
 
   /// Build a new MS style inline asm statement.
@@ -8564,7 +8567,14 @@ template <typename Derived>
 StmtResult
 TreeTransform<Derived>::TransformAttributedStmt(AttributedStmt *S,
                                                 StmtDiscardKind SDK) {
-  StmtResult SubStmt = getDerived().TransformStmt(S->getSubStmt(), SDK);
+  // The attribute stays on the AttributedStmt. Pass its mode explicitly when
+  // rebuilding asm so target assembly formatting checks do not apply to IR.
+  bool IsLLVMIR = llvm::any_of(
+      S->getAttrs(), [](const Attr *A) { return isa<LLVMIRAttr>(A); });
+  StmtResult SubStmt = IsLLVMIR
+                           ? getDerived().TransformGCCAsmStmtImpl(
+                                 cast<GCCAsmStmt>(S->getSubStmt()), true)
+                           : getDerived().TransformStmt(S->getSubStmt(), SDK);
   if (SubStmt.isInvalid())
     return StmtError();
 
@@ -8937,6 +8947,12 @@ TreeTransform<Derived>::TransformDeclStmt(DeclStmt *S) {
 template<typename Derived>
 StmtResult
 TreeTransform<Derived>::TransformGCCAsmStmt(GCCAsmStmt *S) {
+  return getDerived().TransformGCCAsmStmtImpl(S, false);
+}
+
+template <typename Derived>
+StmtResult TreeTransform<Derived>::TransformGCCAsmStmtImpl(GCCAsmStmt *S,
+                                                           bool IsLLVMIR) {
 
   SmallVector<Expr*, 8> Constraints;
   SmallVector<Expr*, 8> Exprs;
@@ -9025,12 +9041,10 @@ TreeTransform<Derived>::TransformGCCAsmStmt(GCCAsmStmt *S) {
   if (!getDerived().AlwaysRebuild() && !ExprsChanged)
     return S;
 
-  return getDerived().RebuildGCCAsmStmt(S->getAsmLoc(), S->isSimple(),
-                                        S->isVolatile(), S->getNumOutputs(),
-                                        S->getNumInputs(), Names.data(),
-                                        Constraints, Exprs, AsmString.get(),
-                                        Clobbers, S->getNumLabels(),
-                                        S->getRParenLoc());
+  return getDerived().RebuildGCCAsmStmt(
+      S->getAsmLoc(), S->isSimple(), S->isVolatile(), S->getNumOutputs(),
+      S->getNumInputs(), Names.data(), Constraints, Exprs, AsmString.get(),
+      Clobbers, S->getNumLabels(), S->getRParenLoc(), IsLLVMIR);
 }
 
 template<typename Derived>

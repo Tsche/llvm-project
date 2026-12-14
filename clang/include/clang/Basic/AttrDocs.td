@@ -11026,3 +11026,58 @@ void example2() {
 ```
   }];
 }
+
+def LLVMIRDocs : Documentation {
+  let Category = DocCatStmt;
+  let Content = [{
+The ``clang::llvm_ir`` attribute interprets the template of a GNU asm
+statement as LLVM IR rather than target assembly. For example:
+
+.. code-block:: c++
+
+  unsigned swap(unsigned x) {
+    unsigned result;
+    [[clang::llvm_ir]] asm("%0 = call i32 @llvm.bswap.i32(i32 %1)"
+                           : "=r"(result) : "r"(x));
+    return result;
+  }
+
+Inputs, outputs, and clobbers use the same validation, operand lowering, and
+output conversions as ordinary GNU asm. Memory operands are addresses; register
+operands are LLVM values, including the usual target-specific asm conversions.
+Immediate operands are substituted as LLVM constants. Constraints describe this
+interface; they do not constrain register allocation within the IR template.
+
+Numeric and named substitutions follow GNU asm syntax. Write ``%%`` for a
+literal percent sign in extended asm, including local IR names. The ``c``
+modifier is redundant; ``n`` negates an integer constant. Other target assembly
+formatting modifiers are unsupported. For a ``+`` output, the initial value is
+available through the implicit input operand, numbered after the explicit inputs.
+For example, ``asm("%0 = add i32 %1, 1" : "+r"(x))`` increments ``x``.
+
+The template is an instruction fragment: multiple instructions, basic blocks,
+branches, PHIs, loops, memory operations, atomics, allocas, intrinsics, and calls
+through pointer inputs are supported. Clang parses a temporary function, replaces
+its placeholder arguments with existing LLVM values, and moves its instructions
+into the enclosing function. The temporary function is never emitted. Local names
+are scoped to the fragment, even when the same template is used more than once.
+The final block may fall through to the following C/C++ statement; explicit
+terminators retain their enclosing-function semantics. Output values must satisfy
+LLVM SSA and dominance rules. Symbols already emitted into the current module may
+also be referenced directly; passing symbols as operands avoids relying on
+emission order. Names beginning with ``__clang_`` are reserved.
+
+Volatile asm retains an execution marker; pure IR instructions remain subject
+to LLVM optimization. Explicit clobbers are represented by empty asm barriers
+around the template. ``"memory"`` clobbers retain their compiler barrier effect.
+The ``"unwind"`` clobber permits calls to unwind through the surrounding C++
+exception handling scopes, as with ordinary asm.
+
+Asm goto and module-level definitions are unsupported. Named types from the
+enclosing module are not imported into the template; use literal types or pointer
+operands. Templates are parsed and verified during code generation;
+``-fsyntax-only`` does not check LLVM IR syntax or types. IR instructions retain their normal LLVM semantics, including
+undefined behavior. LLVM IR syntax and intrinsics are not a stable interface
+across LLVM releases.
+  }];
+}

@@ -3541,9 +3541,11 @@ public:
   /// it into pieces.  If the asm string is erroneous, emit errors and return
   /// true, otherwise return false.  This handles canonicalization and
   /// translation of strings from GCC syntax to LLVM IR syntax, and handles
-  //// flattening of named references like %[foo] to Operand AsmStringPiece's.
+  /// flattening of named references like %[foo] to Operand AsmStringPiece's.
+  /// IsLLVMIR disables target assembly dialect alternatives.
   unsigned AnalyzeAsmString(SmallVectorImpl<AsmStringPiece> &Pieces,
-                            const ASTContext &C, unsigned &DiagOffs) const;
+                            const ASTContext &C, unsigned &DiagOffs,
+                            bool IsLLVMIR = false) const;
 
   /// Assemble final IR asm string.
   std::string generateAsmString(const ASTContext &C) const;

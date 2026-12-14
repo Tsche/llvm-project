@@ -347,18 +347,21 @@ Retry:
     return ParseDeferStatement(TrailingElseLoc);
 
   case tok::kw_asm: {
-    for (const ParsedAttr &AL : CXX11Attrs)
-      // Could be relaxed if asm-related regular keyword attributes are
-      // added later.
+    for (ParsedAttr &AL : CXX11Attrs) {
+      if (AL.getKind() == ParsedAttr::AT_LLVMIR)
+        continue;
       (AL.isRegularKeywordAttribute()
            ? Diag(AL.getRange().getBegin(), diag::err_keyword_not_allowed)
            : Diag(AL.getRange().getBegin(), diag::warn_attribute_ignored))
           << AL;
-    // Prevent these from being interpreted as statement attributes later on.
-    CXX11Attrs.clear();
+      AL.setInvalid();
+    }
     ProhibitAttributes(GNUAttrs);
     bool msAsm = false;
-    Res = ParseAsmStatement(msAsm);
+    bool IsLLVMIR = llvm::any_of(CXX11Attrs, [](const ParsedAttr &A) {
+      return A.getKind() == ParsedAttr::AT_LLVMIR && !A.isInvalid();
+    });
+    Res = ParseAsmStatement(msAsm, IsLLVMIR);
     if (msAsm) return Res;
     SemiError = "asm";
     break;
