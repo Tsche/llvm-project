@@ -1116,6 +1116,9 @@ CanThrowResult Sema::canThrow(const Stmt *S) {
   //   [Can throw] if in a potentially-evaluated context the expression would
   //   contain:
   switch (S->getStmtClass()) {
+  case Stmt::LLVMIRBodyStmtClass:
+    return CT_Can;
+
   case Expr::ConstantExprClass:
     return canThrow(cast<ConstantExpr>(S)->getSubExpr());
 

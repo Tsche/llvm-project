@@ -3285,6 +3285,12 @@ void TextNodeDumper::VisitConceptDecl(const ConceptDecl *D) {
   dumpLinkageAndVisibility(D);
 }
 
+void TextNodeDumper::VisitLLVMIRBodyStmt(const LLVMIRBodyStmt *S) {
+  VisitStmt(S);
+  OS << " \"";
+  OS.write_escaped(S->getBodyText()) << '"';
+}
+
 void TextNodeDumper::VisitCompoundStmt(const CompoundStmt *S) {
   VisitStmt(S);
   if (S->hasStoredFPFeatures())

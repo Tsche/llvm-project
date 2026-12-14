@@ -49,6 +49,14 @@
 
 using namespace clang;
 
+LLVMIRBodyStmt *LLVMIRBodyStmt::Create(const ASTContext &Context,
+                                       StringRef BodyText,
+                                       SourceLocation LBraceLoc,
+                                       SourceLocation RBraceLoc) {
+  return new (Context)
+      LLVMIRBodyStmt(Context.backupStr(BodyText), LBraceLoc, RBraceLoc);
+}
+
 #define STMT(CLASS, PARENT)
 #define STMT_RANGE(BASE, FIRST, LAST)
 #define LAST_STMT_RANGE(BASE, FIRST, LAST)                                     \

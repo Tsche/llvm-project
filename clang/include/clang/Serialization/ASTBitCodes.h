@@ -2111,6 +2111,9 @@ enum StmtCode {
   EXPR_HLSL_OUT_ARG,
 
   STMT_DEFER,
+
+  /// An LLVMIRBodyStmt record.
+  STMT_LLVM_IR_BODY,
 };
 
 /// The kinds of designators that can occur in a

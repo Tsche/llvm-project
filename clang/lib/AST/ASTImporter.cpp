@@ -590,6 +590,7 @@ namespace clang {
     ExpectedStmt VisitGCCAsmStmt(GCCAsmStmt *S);
     ExpectedStmt VisitDeclStmt(DeclStmt *S);
     ExpectedStmt VisitNullStmt(NullStmt *S);
+    ExpectedStmt VisitLLVMIRBodyStmt(LLVMIRBodyStmt *S);
     ExpectedStmt VisitCompoundStmt(CompoundStmt *S);
     ExpectedStmt VisitCaseStmt(CaseStmt *S);
     ExpectedStmt VisitDefaultStmt(DefaultStmt *S);
@@ -7170,6 +7171,16 @@ ExpectedStmt ASTNodeImporter::VisitNullStmt(NullStmt *S) {
     return ToSemiLocOrErr.takeError();
   return new (Importer.getToContext()) NullStmt(
       *ToSemiLocOrErr, S->hasLeadingEmptyMacro());
+}
+
+ExpectedStmt ASTNodeImporter::VisitLLVMIRBodyStmt(LLVMIRBodyStmt *S) {
+  Error Err = Error::success();
+  auto ToBeginLoc = importChecked(Err, S->getBeginLoc());
+  auto ToEndLoc = importChecked(Err, S->getEndLoc());
+  if (Err)
+    return std::move(Err);
+  return LLVMIRBodyStmt::Create(Importer.getToContext(), S->getBodyText(),
+                                ToBeginLoc, ToEndLoc);
 }
 
 ExpectedStmt ASTNodeImporter::VisitCompoundStmt(CompoundStmt *S) {

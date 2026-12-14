@@ -7795,6 +7795,7 @@ public:
 
   StmtResult ParseSEHLeaveStatement();
 
+  Decl *ParseLLVMIRFunctionBody(Decl *D, ParseScope &BodyScope);
   Decl *ParseFunctionStatementBody(Decl *Decl, ParseScope &BodyScope);
 
   /// ParseFunctionTryBlock - Parse a C++ function-try-block.

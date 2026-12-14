@@ -5692,3 +5692,10 @@ def Personality : InheritableAttr {
   let Subjects = SubjectList<[Function]>;
   let Documentation = [PersonalityDocs];
 }
+
+// A function whose body is LLVM IR rather than C or C++.
+def LLVMIR : InheritableAttr {
+  let Spellings = [CXX11<"clang", "llvm_ir">, C23<"clang", "llvm_ir">];
+  let Subjects = SubjectList<[Function], ErrorDiag>;
+  let Documentation = [LLVMIRDocs];
+}

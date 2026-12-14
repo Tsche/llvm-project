@@ -11,11 +11,13 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "clang/AST/Attr.h"
 #include "clang/AST/PrettyDeclStackTrace.h"
 #include "clang/Basic/Attributes.h"
 #include "clang/Basic/PrettyStackTrace.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/TokenKinds.h"
+#include "clang/Lex/Lexer.h"
 #include "clang/Parse/LoopHint.h"
 #include "clang/Parse/Parser.h"
 #include "clang/Parse/RAIIObjectsForParser.h"
@@ -29,6 +31,10 @@
 #include "clang/Sema/TypoCorrection.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/AsmParser/LLLexer.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
 #include <optional>
 
 using namespace clang;
@@ -2593,9 +2599,75 @@ Parser::ParsePragmaLoopHint(StmtVector &Stmts, ParsedStmtContext StmtCtx,
   return S;
 }
 
+Decl *Parser::ParseLLVMIRFunctionBody(Decl *D, ParseScope &BodyScope) {
+  auto *FD = D->getAsFunction();
+  SourceLocation LBraceLoc = Tok.getLocation();
+  auto *L = static_cast<Lexer *>(PP.getCurrentLexer());
+  SourceManager &SM = PP.getSourceManager();
+  if (!L || LBraceLoc.isMacroID() ||
+      SM.getFileID(LBraceLoc) != L->getFileID() ||
+      L->getCurrentBufferOffset() != SM.getFileOffset(LBraceLoc) + 1) {
+    Diag(LBraceLoc, diag::err_llvm_ir_function)
+        << "body must be written directly in a source file";
+    FD->setInvalidDecl();
+    ConsumeBrace();
+    SkipUntil(tok::r_brace);
+    BodyScope.Exit();
+    return Actions.ActOnFinishFunctionBody(D, nullptr);
+  }
+
+  // Use LLVM's token boundaries so braces in comments, quoted identifiers,
+  // and string constants cannot terminate the body. Do not lex past its '}'.
+  unsigned Begin = SM.getFileOffset(LBraceLoc) + 1;
+  StringRef Source = L->getBuffer().drop_front(Begin);
+  llvm::SourceMgr IRSM;
+  IRSM.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBuffer(Source, "llvm_ir"),
+                          llvm::SMLoc());
+  llvm::LLVMContext Context;
+  llvm::SMDiagnostic Error;
+  llvm::LLLexer IRLexer(Source, IRSM, Error, Context);
+  unsigned Depth = 1;
+  bool Invalid = false;
+  while (Depth) {
+    llvm::lltok::Kind Kind = IRLexer.Lex();
+    if (Kind == llvm::lltok::Eof)
+      break;
+    if (Kind == llvm::lltok::lbrace)
+      ++Depth;
+    else if (Kind == llvm::lltok::rbrace)
+      --Depth;
+    else if (Kind == llvm::lltok::Error && !Invalid) {
+      SourceLocation Loc = LBraceLoc.getLocWithOffset(
+          1 + (IRLexer.getLoc().getPointer() - Source.data()));
+      Diag(Loc, diag::err_llvm_ir_function)
+          << (Error.getMessage().empty() ? "invalid token in LLVM IR body"
+                                         : Error.getMessage());
+      Invalid = true;
+      FD->setInvalidDecl();
+    }
+  }
+  unsigned Length = IRLexer.getLoc().getPointer() - Source.data();
+  SourceLocation RBraceLoc = LBraceLoc.getLocWithOffset(1 + Length);
+  if (Depth) {
+    Diag(RBraceLoc, diag::err_expected) << tok::r_brace;
+    FD->setInvalidDecl();
+  }
+  Stmt *Body = LLVMIRBodyStmt::Create(
+      Actions.Context, Source.take_front(Length), LBraceLoc, RBraceLoc);
+  L->seek(Begin + Length + (Depth == 0), false);
+  PrevTokLocation = RBraceLoc;
+  PP.Lex(Tok);
+  BodyScope.Exit();
+  return Actions.ActOnFinishFunctionBody(D, Body);
+}
+
 Decl *Parser::ParseFunctionStatementBody(Decl *Decl, ParseScope &BodyScope) {
   assert(Tok.is(tok::l_brace));
   SourceLocation LBraceLoc = Tok.getLocation();
+
+  if (auto *FD = Decl ? Decl->getAsFunction() : nullptr;
+      FD && FD->hasAttr<LLVMIRAttr>())
+    return ParseLLVMIRFunctionBody(Decl, BodyScope);
 
   PrettyDeclStackTraceEntry CrashInfo(Actions.Context, Decl, LBraceLoc,
                                       "parsing function body");

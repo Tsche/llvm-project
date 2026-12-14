@@ -401,6 +401,10 @@ class StmtComparer {
     return true;
   }
 
+  bool IsStmtEquivalent(const LLVMIRBodyStmt *S1, const LLVMIRBodyStmt *S2) {
+    return S1->getBodyText() == S2->getBodyText();
+  }
+
   bool IsStmtEquivalent(const CXXBoolLiteralExpr *E1, const CXXBoolLiteralExpr *E2) {
     return E1->getValue() == E2->getValue();
   }

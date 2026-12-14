@@ -136,6 +136,14 @@ void ASTStmtWriter::VisitNullStmt(NullStmt *S) {
   Code = serialization::STMT_NULL;
 }
 
+void ASTStmtWriter::VisitLLVMIRBodyStmt(LLVMIRBodyStmt *S) {
+  VisitStmt(S);
+  Record.AddSourceLocation(S->getBeginLoc());
+  Record.AddSourceLocation(S->getEndLoc());
+  Record.AddString(S->getBodyText());
+  Code = serialization::STMT_LLVM_IR_BODY;
+}
+
 void ASTStmtWriter::VisitCompoundStmt(CompoundStmt *S) {
   VisitStmt(S);
 

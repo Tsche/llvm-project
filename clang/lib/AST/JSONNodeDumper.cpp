@@ -1950,6 +1950,11 @@ llvm::json::Object JSONNodeDumper::createFPOptions(FPOptionsOverride FPO) {
   return Ret;
 }
 
+void JSONNodeDumper::VisitLLVMIRBodyStmt(const LLVMIRBodyStmt *S) {
+  VisitStmt(S);
+  JOS.attribute("body", S->getBodyText());
+}
+
 void JSONNodeDumper::VisitCompoundStmt(const CompoundStmt *S) {
   VisitStmt(S);
   if (S->hasStoredFPFeatures())

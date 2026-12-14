@@ -1748,6 +1748,43 @@ public:
   }
 };
 
+/// An uninterpreted LLVM IR function body, including its brace locations.
+/// The text is owned by the ASTContext and excludes the enclosing braces.
+class LLVMIRBodyStmt final : public Stmt {
+  friend class ASTStmtReader;
+
+  SourceLocation LBraceLoc, RBraceLoc;
+  StringRef BodyText;
+
+  LLVMIRBodyStmt(StringRef BodyText, SourceLocation LBraceLoc,
+                 SourceLocation RBraceLoc)
+      : Stmt(LLVMIRBodyStmtClass), LBraceLoc(LBraceLoc), RBraceLoc(RBraceLoc),
+        BodyText(BodyText) {}
+
+public:
+  explicit LLVMIRBodyStmt(EmptyShell Empty)
+      : Stmt(LLVMIRBodyStmtClass, Empty) {}
+
+  static LLVMIRBodyStmt *Create(const ASTContext &Context, StringRef BodyText,
+                                SourceLocation LBraceLoc,
+                                SourceLocation RBraceLoc);
+
+  StringRef getBodyText() const { return BodyText; }
+  SourceLocation getBeginLoc() const { return LBraceLoc; }
+  SourceLocation getEndLoc() const { return RBraceLoc; }
+
+  static bool classof(const Stmt *S) {
+    return S->getStmtClass() == LLVMIRBodyStmtClass;
+  }
+
+  child_range children() {
+    return child_range(child_iterator(), child_iterator());
+  }
+  const_child_range children() const {
+    return const_child_range(const_child_iterator(), const_child_iterator());
+  }
+};
+
 /// CompoundStmt - This represents a group of statements like { stmt stmt }.
 class CompoundStmt final
     : public Stmt,

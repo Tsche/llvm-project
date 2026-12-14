@@ -12489,6 +12489,27 @@ static void CheckConstPureAttributesUsage(Sema &S, FunctionDecl *NewFD) {
   }
 }
 
+static void checkLLVMIRFunctionDeclaration(Sema &S, FunctionDecl *FD) {
+  const auto *A = FD->getAttr<LLVMIRAttr>();
+  if (!A || FD->isInvalidDecl())
+    return;
+
+  StringRef Reason;
+  if (isa<CXXMethodDecl>(FD))
+    Reason = "member functions are not supported";
+  else if (FD->isConstexpr())
+    Reason = "constexpr functions are not supported";
+  else if (FD->getReturnType()->getContainedDeducedType())
+    Reason = "deduced return types are not supported";
+  else if (FD->getTemplatedKind() != FunctionDecl::TK_NonTemplate ||
+           FD->getType()->isDependentType())
+    Reason = "templates and deduced parameter types are not supported";
+  if (!Reason.empty()) {
+    S.Diag(A->getLocation(), diag::err_llvm_ir_function) << Reason;
+    FD->setInvalidDecl();
+  }
+}
+
 bool Sema::CheckFunctionDeclaration(Scope *S, FunctionDecl *NewFD,
                                     LookupResult &Previous,
                                     bool IsMemberSpecialization,
@@ -12869,6 +12890,8 @@ bool Sema::CheckFunctionDeclaration(Scope *S, FunctionDecl *NewFD,
       CUDA().checkTargetOverload(NewFD, Previous);
     }
   }
+
+  checkLLVMIRFunctionDeclaration(*this, NewFD);
 
   if (DeclIsDefn && Context.getTargetInfo().getTriple().isAArch64())
     ARM().CheckSMEFunctionDefAttributes(NewFD);
@@ -16577,6 +16600,10 @@ Decl *Sema::ActOnStartOfFunctionDef(Scope *FnBodyScope, Decl *D,
   else
     FD = cast<FunctionDecl>(D);
 
+  // Specialization information may have been attached after checking the
+  // declaration. Diagnose unsupported definitions before parsing their bodies.
+  checkLLVMIRFunctionDeclaration(*this, FD);
+
   // Do not push if it is a lambda because one is already pushed when building
   // the lambda in ActOnStartOfLambdaDefinition().
   if (!isLambdaCallOperator(FD))
@@ -16835,6 +16862,14 @@ void Sema::computeNRVO(Stmt *Body, FunctionScopeInfo *Scope) {
 }
 
 bool Sema::canDelayFunctionBody(const Declarator &D) {
+  // Even an invalid IR template body must bypass C++ token caching.
+  auto IsLLVMIR = [](const ParsedAttr &A) {
+    return A.getKind() == ParsedAttr::AT_LLVMIR;
+  };
+  if (llvm::any_of(D.getAttributes(), IsLLVMIR) ||
+      llvm::any_of(D.getDeclSpec().getAttributes(), IsLLVMIR))
+    return false;
+
   // We can't delay parsing the body of a constexpr function template (yet).
   if (D.getDeclSpec().hasConstexprSpecifier())
     return false;
@@ -16865,6 +16900,9 @@ bool Sema::canSkipFunctionBody(Decl *D) {
   // We cannot skip the body of a function with an undeduced return type,
   // because any callers of that function need to know the type.
   if (const FunctionDecl *FD = D->getAsFunction()) {
+    // Capturing raw IR is already the equivalent of skipping a C++ body.
+    if (FD->hasAttr<LLVMIRAttr>())
+      return false;
     if (FD->isConstexpr())
       return false;
     // We can't simply call Type::isUndeducedType here, because inside template
@@ -17112,10 +17150,10 @@ Decl *Sema::ActOnFinishFunctionBody(Decl *dcl, Stmt *Body, bool IsInstantiation,
         Diag(FD->getLocation(), diag::ext_pure_function_definition);
 
       if (!FD->isInvalidDecl()) {
-        // Don't diagnose unused parameters of defaulted, deleted or naked
-        // functions.
+        // Don't diagnose unused parameters of defaulted, deleted, naked, or
+        // LLVM IR functions.
         if (!FD->isDeleted() && !FD->isDefaulted() && !FD->hasSkippedBody() &&
-            !FD->hasAttr<NakedAttr>())
+            !FD->hasAttr<NakedAttr>() && !isa_and_nonnull<LLVMIRBodyStmt>(Body))
           DiagnoseUnusedParameters(FD->parameters());
         DiagnoseSizeOfParametersAndReturnValue(FD->parameters(),
                                                FD->getReturnType(), FD);
@@ -17391,7 +17429,8 @@ Decl *Sema::ActOnFinishFunctionBody(Decl *dcl, Stmt *Body, bool IsInstantiation,
           getDiagnostics().getSuppressAllDiagnostics()) {
         DiscardCleanupsInEvaluationContext();
       }
-      if (!hasUncompilableErrorOccurred() && !isa<FunctionTemplateDecl>(dcl)) {
+      if (!hasUncompilableErrorOccurred() && !isa<FunctionTemplateDecl>(dcl) &&
+          !isa<LLVMIRBodyStmt>(Body)) {
         // Since the body is valid, issue any analysis-based warnings that are
         // enabled.
         ActivePolicy = &WP;

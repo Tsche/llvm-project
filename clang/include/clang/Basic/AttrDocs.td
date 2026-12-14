@@ -11026,3 +11026,41 @@ void example2() {
 ```
   }];
 }
+
+def LLVMIRDocs : Documentation {
+  let Category = DocCatFunction;
+  let Content = [{
+The ``clang::llvm_ir`` attribute marks a function definition whose body is LLVM
+IR instead of C or C++. For example:
+
+.. code-block:: c++
+
+  [[clang::llvm_ir]]
+  unsigned swap(unsigned x) {
+    %r = call i32 @llvm.bswap.i32(i32 %x)
+    ret i32 %r
+  }
+
+Clang supplies the LLVM function signature using the declaration's target ABI.
+Named parameters are available as LLVM SSA values with the same names. Unnamed
+parameters use LLVM's usual numeric argument names. The body must contain valid,
+complete LLVM IR, including terminators. Its instructions enter the normal LLVM
+optimization and code generation pipeline; no wrapper function or call is emitted.
+Linkage, name mangling, calling convention, and target attributes come from the
+C or C++ declaration.
+
+The body is tokenized with the LLVM lexer. LLVM ``;`` and ``/* ... */`` comments,
+quoted names, string constants, and nested aggregate braces are preserved. C/C++ macros and preprocessor
+directives are not expanded inside it. The braces delimiting the body must be
+written directly in a source file. Function bodies are retained as opaque IR-body nodes in the AST and in
+precompiled headers.
+
+This attribute supports non-template, non-member, non-constexpr functions with
+explicit return and parameter types. Signatures requiring indirect or expanded ABI parameters are unsupported.
+LLVM types in the body must match the lowered function signature. Existing module
+symbols may be referenced directly; named types from the surrounding module are
+not imported. LLVM lexical errors are diagnosed during parsing. Instruction
+syntax, types, and verification are checked during code generation, not by
+``-fsyntax-only``. LLVM IR syntax is not a stable interface across releases.
+  }];
+}

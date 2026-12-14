@@ -98,6 +98,7 @@ void CodeGenFunction::EmitStmt(const Stmt *S, ArrayRef<const Attr *> Attrs) {
 
   switch (S->getStmtClass()) {
   case Stmt::NoStmtClass:
+  case Stmt::LLVMIRBodyStmtClass:
   case Stmt::CXXCatchStmtClass:
   case Stmt::SEHExceptStmtClass:
   case Stmt::SEHFinallyStmtClass:

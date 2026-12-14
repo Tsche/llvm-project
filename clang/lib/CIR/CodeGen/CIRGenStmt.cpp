@@ -221,6 +221,9 @@ mlir::LogicalResult CIRGenFunction::emitStmt(const Stmt *s,
     return mlir::success();
 
   switch (s->getStmtClass()) {
+  case Stmt::LLVMIRBodyStmtClass:
+    cgm.errorNYI(s->getSourceRange(), "LLVM IR function bodies");
+    return mlir::failure();
   case Stmt::NoStmtClass:
   case Stmt::CXXCatchStmtClass:
   case Stmt::SEHExceptStmtClass:

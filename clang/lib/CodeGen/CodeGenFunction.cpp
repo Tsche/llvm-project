@@ -39,6 +39,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/AsmParser/LLParser.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -47,12 +48,16 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Support/CRC.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/SipHash.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
+#include <algorithm>
 #include <optional>
 
 using namespace clang;
@@ -1500,6 +1505,116 @@ QualType CodeGenFunction::BuildFunctionArgList(GlobalDecl GD,
   return ResTy;
 }
 
+// The declaration supplies the ABI and symbol; only its body is written in IR.
+void CodeGenFunction::EmitLLVMIRFunction(const FunctionDecl *FD,
+                                         llvm::Function *Fn,
+                                         const CGFunctionInfo &FnInfo) {
+  auto Reject = [&](StringRef Reason) {
+    CGM.Error(FD->getLocation(),
+              (Twine("invalid llvm_ir function: ") + Reason).str());
+  };
+  auto IsDirect = [](const ABIArgInfo &Info) {
+    return Info.isDirect() || Info.isExtend() || Info.isIgnore();
+  };
+  if (!IsDirect(FnInfo.getReturnInfo()) ||
+      !llvm::all_of(FnInfo.arguments(),
+                    [&](const auto &Arg) {
+                      return IsDirect(Arg.info) && !Arg.info.isIgnore();
+                    }) ||
+      Fn->arg_size() != FD->getNumParams())
+    return Reject("signature requires indirect or expanded ABI parameters");
+  const auto *Body = cast<LLVMIRBodyStmt>(FD->getBody());
+  llvm::LLVMContext &Ctx = CGM.getLLVMContext();
+  bool DiscardNames = Ctx.shouldDiscardValueNames();
+  Ctx.setDiscardValueNames(false);
+  llvm::scope_exit RestoreNames(
+      [&] { Ctx.setDiscardValueNames(DiscardNames); });
+
+  std::string Assembly;
+  llvm::raw_string_ostream OS(Assembly);
+  OS << "define ";
+  Fn->getReturnType()->print(OS);
+  OS << ' ';
+  Fn->printAsOperand(OS, false);
+  OS << '(';
+  for (llvm::Argument &Arg : Fn->args())
+    Arg.setName("");
+  unsigned Unnamed = 0;
+  for (unsigned I = 0; I != FD->getNumParams(); ++I) {
+    if (I)
+      OS << ", ";
+    Fn->getArg(I)->getType()->print(OS);
+    OS << ' ';
+    StringRef Name = FD->getParamDecl(I)->getName();
+    if (Name.empty())
+      OS << '%' << Unnamed++;
+    else {
+      Fn->getArg(I)->setName(Name);
+      Fn->getArg(I)->printAsOperand(OS, false);
+    }
+  }
+  if (Fn->isVarArg())
+    OS << (Fn->arg_empty() ? "..." : ", ...");
+  OS << ')';
+  if (Fn->getAddressSpace())
+    OS << " addrspace(" << Fn->getAddressSpace() << ')';
+  OS << " {";
+  unsigned HeaderSize = Assembly.size();
+  OS << Body->getBodyText() << "\n}\n";
+
+  // Parse the real definition in the current module, where existing symbols
+  // are available. Keep Clang's canonical Function (and all its ABI properties)
+  // by taking the parsed argument list and blocks; no SSA remapping is needed.
+  llvm::Module &M = CGM.getModule();
+  std::string Name = Fn->getName().str();
+  Fn->removeFromParent();
+  llvm::SourceMgr SM;
+  SM.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBuffer(Assembly, "llvm_ir"),
+                        llvm::SMLoc());
+  llvm::SMDiagnostic Error;
+  bool Failed;
+  {
+    llvm::LLParser Parser(Assembly, SM, Error, &M, nullptr, Ctx);
+    // The surrounding translation unit's debug metadata is not finalized yet.
+    Failed = Parser.Run(/*UpgradeDebugInfo=*/false);
+  }
+  llvm::Function *Parsed = M.getFunction(Name);
+  if (Parsed) {
+    if (!Failed) {
+      Fn->stealArgumentListFrom(*Parsed);
+      Fn->splice(Fn->end(), Parsed);
+    }
+    Parsed->replaceAllUsesWith(Fn);
+    Parsed->eraseFromParent();
+  }
+  M.getFunctionList().push_back(Fn);
+  if (Failed) {
+    SourceLocation Loc = Body->getBeginLoc().getLocWithOffset(1);
+    if (Error.getLoc().isValid()) {
+      ptrdiff_t Offset =
+          Error.getLoc().getPointer() - Assembly.data() - HeaderSize;
+      Loc = Loc.getLocWithOffset(
+          std::clamp<ptrdiff_t>(Offset, 0, Body->getBodyText().size()));
+    }
+    CGM.Error(Loc,
+              (Twine("invalid llvm_ir function: ") + Error.getMessage()).str());
+    return;
+  }
+  if (DiscardNames) {
+    for (llvm::Argument &Arg : Fn->args())
+      Arg.setName("");
+    for (llvm::BasicBlock &BB : *Fn) {
+      BB.setName("");
+      for (llvm::Instruction &I : BB)
+        I.setName("");
+    }
+  }
+  std::string Message;
+  llvm::raw_string_ostream Errors(Message);
+  if (llvm::verifyFunction(*Fn, &Errors))
+    Reject(Errors.str());
+}
+
 void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
                                    const CGFunctionInfo &FnInfo) {
   assert(Fn && "generating code for null Function");
@@ -1510,6 +1625,11 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
   QualType ResTy = BuildFunctionArgList(GD, Args);
 
   CGM.getTargetCodeGenInfo().checkFunctionABI(CGM, FD);
+
+  if (isa_and_nonnull<LLVMIRBodyStmt>(FD->getBody())) {
+    EmitLLVMIRFunction(FD, Fn, FnInfo);
+    return;
+  }
 
   if (FD->isInlineBuiltinDeclaration()) {
     // When generating code for a builtin with an inline declaration, use a

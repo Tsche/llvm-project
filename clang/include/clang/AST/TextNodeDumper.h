@@ -267,6 +267,7 @@ public:
   void VisitReturnStmt(const ReturnStmt *Node);
   void VisitCoawaitExpr(const CoawaitExpr *Node);
   void VisitCoreturnStmt(const CoreturnStmt *Node);
+  void VisitLLVMIRBodyStmt(const LLVMIRBodyStmt *S);
   void VisitCompoundStmt(const CompoundStmt *Node);
   void VisitCXXExpansionStmtPattern(const CXXExpansionStmtPattern *Node);
   void

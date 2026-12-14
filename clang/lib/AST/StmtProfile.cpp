@@ -256,8 +256,11 @@ void StmtProfiler::VisitDeclStmt(const DeclStmt *S) {
     VisitDecl(D);
 }
 
-void StmtProfiler::VisitNullStmt(const NullStmt *S) {
+void StmtProfiler::VisitNullStmt(const NullStmt *S) { VisitStmt(S); }
+
+void StmtProfiler::VisitLLVMIRBodyStmt(const LLVMIRBodyStmt *S) {
   VisitStmt(S);
+  ID.AddString(S->getBodyText());
 }
 
 void StmtProfiler::VisitCompoundStmt(const CompoundStmt *S) {

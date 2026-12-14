@@ -8,6 +8,7 @@ class StmtNode<StmtNode base, bit abstract = 0> : ASTNode, AttrSubject {
 // Statements
 def Stmt : StmtNode<?, 1>;
 def NullStmt : StmtNode<Stmt>;
+def LLVMIRBodyStmt : StmtNode<Stmt>;
 def CompoundStmt : StmtNode<Stmt>;
 def IfStmt : StmtNode<Stmt>;
 def SwitchStmt : StmtNode<Stmt>;

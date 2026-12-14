@@ -112,10 +112,18 @@ namespace {
         OS << " ";
         PrintRawCompoundStmt(CS);
         OS << NL;
+      } else if (auto *IR = dyn_cast<LLVMIRBodyStmt>(S)) {
+        OS << " ";
+        PrintRawLLVMIRBodyStmt(IR);
+        OS << NL;
       } else {
         OS << NL;
         PrintStmt(S);
       }
+    }
+
+    void PrintRawLLVMIRBodyStmt(LLVMIRBodyStmt *S) {
+      OS << '{' << S->getBodyText() << '}';
     }
 
     void PrintRawCompoundStmt(CompoundStmt *S);
@@ -268,6 +276,12 @@ void StmtPrinter::VisitDeclStmt(DeclStmt *Node) {
       !isa<CXXExpansionStmtDecl, OpenACCDeclareDecl, OpenACCRoutineDecl>(
           Node->getSingleDecl()))
     OS << ";";
+  OS << NL;
+}
+
+void StmtPrinter::VisitLLVMIRBodyStmt(LLVMIRBodyStmt *Node) {
+  Indent();
+  PrintRawLLVMIRBodyStmt(Node);
   OS << NL;
 }
 

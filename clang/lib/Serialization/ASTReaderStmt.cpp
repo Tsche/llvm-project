@@ -149,6 +149,13 @@ void ASTStmtReader::VisitNullStmt(NullStmt *S) {
   S->NullStmtBits.HasLeadingEmptyMacro = Record.readInt();
 }
 
+void ASTStmtReader::VisitLLVMIRBodyStmt(LLVMIRBodyStmt *S) {
+  VisitStmt(S);
+  S->LBraceLoc = readSourceLocation();
+  S->RBraceLoc = readSourceLocation();
+  S->BodyText = Record.getContext().backupStr(readString());
+}
+
 void ASTStmtReader::VisitCompoundStmt(CompoundStmt *S) {
   VisitStmt(S);
   SmallVector<Stmt *, 16> Stmts;
@@ -3202,6 +3209,10 @@ Stmt *ASTReader::ReadStmtFromStream(ModuleFile &F) {
 
     case STMT_NULL:
       S = new (Context) NullStmt(Empty);
+      break;
+
+    case STMT_LLVM_IR_BODY:
+      S = new (Context) LLVMIRBodyStmt(Empty);
       break;
 
     case STMT_COMPOUND: {

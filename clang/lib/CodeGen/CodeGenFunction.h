@@ -5792,6 +5792,9 @@ public:
                                 const FieldDecl *Field);
 
 private:
+  void EmitLLVMIRFunction(const FunctionDecl *FD, llvm::Function *Fn,
+                          const CGFunctionInfo &FnInfo);
+
   QualType getVarArgType(const Expr *Arg);
 
   void EmitDeclMetadata();

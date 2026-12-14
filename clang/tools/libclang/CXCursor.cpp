@@ -372,6 +372,7 @@ CXCursor cxcursor::MakeCXCursor(const Stmt *S, const Decl *Parent,
     K = CXCursor_LabelStmt;
     break;
 
+  case Stmt::LLVMIRBodyStmtClass:
   case Stmt::AttributedStmtClass:
     K = CXCursor_UnexposedStmt;
     break;
