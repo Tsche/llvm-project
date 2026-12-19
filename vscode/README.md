@@ -1,14 +1,16 @@
 # metadbg for VS Code
 
 This extension connects VS Code to the `clang-constexpr-debug --dap` debug
-adapter. It is intentionally written as plain CommonJS with no runtime package
-dependencies and no compilation step.
+adapter. Its strict TypeScript sources compile to a CommonJS extension host and
+separate browser modules. It has no runtime npm dependencies; development
+commands below build only the extension.
 
 ## Setup
 
-Build `clang-constexpr-debug` as part of LLVM outside this extension, then set
-`clang-constexpr.debugAdapterPath` to the resulting executable. If the binary
-is already on `PATH`, the default setting is sufficient.
+Use an already available `clang-constexpr-debug` executable matching the protocol
+version documented here, and set `clang-constexpr.debugAdapterPath` to it. If the
+binary is already on `PATH`, the default setting is sufficient. Extension build
+and verification commands never build Clang.
 
 Run **metadbg: Open Extension Settings**, or open VS Code Settings and search for
 **metadbg: Debug Adapter Path**, or
@@ -36,8 +38,9 @@ is on the environment `PATH` inherited by VS Code. Restart VS Code if you add
 the build directory to `PATH` after VS Code is already running.
 
 For extension development, open this directory in VS Code and start an
-Extension Development Host. The extension entry point is `extension.js`; there
-is no npm install or extension build step.
+Extension Development Host after running `npm run build`. The emitted entry point
+is `dist/src/extension/activate.js`; see the development commands below. The
+prepared container already provides the pinned dependencies.
 
 ## Start a session
 
@@ -123,21 +126,27 @@ to Watch. The evaluator includes the debugged translation unit and places
 snapshots of the selected frame's live variables in scope. Those snapshots are
 ordinary variables in a constant-evaluated helper, not artificially declared
 `constexpr`. Basic Debug Console completion lists the frame's locals and
-arguments.
+arguments. The current watch evaluator exports scalar results; pointer or
+aggregate results backed by its temporary AST fail explicitly.
 
 Expression evaluation uses snapshots while compiling the entered expression.
 **Set Value**, and simple assignments entered in the Debug Console such as
 `n = 4`, write the resulting primitive value back to the stopped interpreter
 frame. Invalid expressions are reported without ending the debug session.
-Locals and arguments expose DAP memory references. The **Constexpr Memory**
-view retains local/argument backing blocks and also snapshots the complete
-interpreter operand stack at every stop, showing typed values, VM
-representation bytes, and addresses. Double-click a
-writable numeric stack slot to replace it with a constant expression. Pointer
-and allocator-backed representations remain read-only to avoid corrupting VM
-ownership. Live `new`, `new[]`, and `operator new` blocks appear separately in
-the heap color; blocks retained after `delete` by outstanding interpreter
-pointers use the freed color.
+Locals and arguments expose DAP memory references. **Constexpr Memory** is a
+live, paused-state view. It separates frame storage, the operand stack, and
+state-local dynamic allocations. Expand a typed row for pointer links,
+declaration/allocation-site navigation, editing supported operands, and optional
+bounded interpreter-byte previews. The view clears on resume and termination;
+its addresses and links are valid only for the current stop. Deleted storage is
+identified explicitly and its byte payload is never read.
+
+The editor's live inline values read ordinary DAP scopes for the selected stack
+frame. They are limited to the stopped statement and expire on resume. Saved
+edits also suppress old values: the source must match an available compiler
+digest or its saved revision at launch. Caller files without source provenance
+are omitted. Enable
+VS Code's **Debug: Inline Values** setting (`auto` or `on`) to display them.
 
 `stepGranularity` selects `expression` (the default) or `opcode`. Expression
 stepping groups the bytecode for each outermost spelled C++ expression into one
@@ -146,7 +155,11 @@ step. Opcode stepping stops for every interpreter instruction. Open the
 raw hexadecimal instruction/operand bytes below their decoded form,
 evaluation IDs and decimal step counters, alternating expression-group
 backgrounds, results that can be serialized, and the moving instruction
-cursor. Hover an opcode to highlight its source expression. Opcodes run for a
+cursor for a matching dispatched instruction while paused. The listing retains
+the latest 5,000 executed rows per retained session, with at most ten sessions.
+Its status identifies the run; background batches do not replace the focused
+session. Hover an opcode to highlight its source expression when its digest
+matches the saved document. Opcodes run for a
 Debug Console or Watch expression are included with a distinct debugger
 background; these synthetic evaluations may not have a source range. The
 bytes are controlled by a checkbox and the table columns are resizable. Step
@@ -157,7 +170,10 @@ Control-flow opcodes use the controlling expression range (for example, an
 The command palette also provides **metadbg: Toggle Expression/Opcode
 Stepping**.
 While stopped, the root source range of the current evaluation is highlighted
-independently from the current statement and opcode-hover range.
+independently from the current statement and opcode-hover range. Root marks
+follow the focused debug session and require a matching source digest. Saved
+edits suppress old positions. Live inline values ignore comments and string
+literals, accept Unicode identifiers, and omit ambiguous same-named locals.
 
 This does not affect the separate full-trace output. Call stacks end in a
 evaluation-root frame. A dependent evaluation adopts the template
@@ -167,6 +183,75 @@ location.
 
 The adapter runs one debug session per process. The extension always invokes
 it with exactly `--dap` and communicates over standard input/output.
+
+## Explore recorded compiler activity
+
+An updated adapter advertises inspection protocol v1. After running a TU,
+underlined source ranges, compact **observed** hints and source hovers expose
+recorded results. The **Evaluation graph** in the Debug sidebar follows your
+source selection. Click a hint or use **Inspect Constant Evaluations Here** to
+open the graph beside your code.
+
+The graph retains the complete recorded evaluation, including its observed call
+nesting and template context. It is restored from history and extended as new
+observations arrive. **Follow evaluation** tracks the current root and breakpoint;
+turn it off to inspect another evaluation while recording continues.
+
+A compatible completed evaluation can supply the initial graph for a new run.
+Long-dashed nodes and “previous” values are historical work which this run has
+not observed yet. Matching observations confirm those nodes in place. If the
+observed prefix differs, the old continuation is removed, earlier work folds
+behind an expandable summary, and the actual continuation grows incrementally.
+The root and the current call path stay available. No prior result is promoted
+to a current result merely because its source matches.
+
+Node borders/accents and **dN** badges show recorded VM stack depth; **▶** marks
+the current stop and clears on resume. The inspector shows the selected result
+and why it was requested, including named template instantiations when recorded.
+Hover a node to highlight its verified source line without moving the cursor or
+scrolling. Click to select the recording and reveal source in its editor column.
+The surrounding graph stays visible while one inspector shows result and cause.
+
+Expand/collapse branches directly on their nodes; **+N** reveals additional
+recorded work in place. **Overview** unfolds the retained evaluation, and search
+finds work beyond the visible fold while keeping its known request paths.
+Pan by dragging the background or scrolling, zoom with **+**/**−** or Ctrl+wheel,
+and use **Fit**, **Root**, **Back** or **Center selected evaluation** to navigate.
+Centering changes the camera, preserving the evaluation graph. The two arrow
+controls choose left-to-right or top-to-bottom layout. Large evaluations use
+expandable folds within a 512-node render budget; the full trace stays retained
+under the archive's observation limits. Arrows represent recorded requests,
+observed depth nesting and template context;
+the adapter does not provide a complete C++ data-dependency graph.
+See [graph design and Templight/Templar notes](EVALUATION_GRAPHS.md) for the model
+and the distinction between occurrences, grouped observations and explicit reuse.
+
+Repeated occurrences use previous/next controls with a distinct-result count,
+instead of a dropdown of every observation. Each occurrence retains its own
+TU/run and original replay checkpoint. Source links, **Copy result** and
+**Debug occurrence** act directly on the selected recording. Missing
+semantic reasons and partial recordings are identified explicitly.
+
+Source annotations require matching digests and disappear for unsaved or changed
+text. The same header location can retain differing observations from multiple
+TUs. This is historical compiler activity, not a display of current stack values.
+Recorded hints are suppressed in the paused source file so live values take
+priority. History is bounded and saved in the extension's workspace storage;
+**Clear Evaluation History** removes it.
+
+**Inspect Paused Function’s Compiled Bytecode** opens a separate code document
+for the current frame's compiled function, including unexecuted branches. It is
+a compilation artifact tied to that run and does not contain stack/heap values.
+
+## Forward debugging
+
+Step Back and Reverse Continue are disabled. Opening a recorded position
+starts a fresh compilation with the original arguments. It cannot restore edits
+or recreate arbitrary interpreter state.
+
+The wire contract is documented in
+[PROTOCOL.md](../clang-tools-extra/clang-constexpr/PROTOCOL.md); architecture,
+verified memory lifetimes and remaining limitations are in [REVIEW.md](REVIEW.md).
 
 ## Constexpr cost traces
 
@@ -198,8 +283,45 @@ Colors use averages by default; set `clang-constexpr.traceCostAggregation` to
 for its color. The step, depth, and compiler-time green/red thresholds are all
 configurable.
 
-Fold computations are costed once even when the value is recalled many times;
-hovers show both the fold count and recall count. Set
-`clang-constexpr.traceFoldRecallWeight` to `reevaluate` to color recalls as if
-the original expression had run again, or leave it at `once` to color the
-actual cached execution cost.
+Trace summaries associate fold observations and recall operations by source
+range. These matches do not establish cache identity or prove which folded value
+was reused. `clang-constexpr.traceFoldRecallWeight: reevaluate` applies the matched
+fold step count to each recall as an exploratory weight; `once` uses the recorded
+step weight. Neither measures hypothetical re-execution or cache savings.
+
+Long recorded values use compact summaries; **Copy result** in the graph
+preserves access to the full accepted result. Data
+omitted by observation limits is marked partial, including retained/batch result
+byte limits when the adapter reports them.
+
+## Source layout and checks
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for subsystem boundaries. Reusable models
+live under `src/core`, wire handling under `src/protocol`, Node adapters under
+`src/platform`, and VS Code integration under `src/extension`. Browser assets
+are grouped by component under `webview`.
+
+All authored code is strict TypeScript. The prepared devcontainer provides
+pinned TypeScript 5.8.3, Node 18 declarations and VS Code 1.75 declarations in
+local `node_modules`; no installation is needed there. Outside that environment,
+run `npm ci` using `package-lock.json`. Development checks require Node 18+;
+the extension's runtime minimum remains VS Code 1.75 / Node 16.14.
+
+```sh
+npm run typecheck # Strict host and browser checks
+npm run build     # Emit extension CommonJS, browser ESM and embedded-source maps
+npm run watch     # Watch both configurations
+npm test          # Build and run model/protocol/mocked-controller tests
+npm run check     # Check types, emitted imports, assets and npm package contents
+npm run clean     # Remove outputs listed by the TypeScript configurations
+```
+
+`package.json` loads `dist/src/extension/activate.js`; build before launching the
+extension development host. Browser templates/styles stay under `webview/`,
+while the loader uses emitted scripts under `dist/browser/webview/`. Both runtime
+module trees are included by the package manifest files allowlist; generated output is
+ignored by Git. Packaging checks inspect npm's dry-run file list, not a VSCE-built
+VSIX. These commands build only extension assets and never build Clang.
+Tests use editor mocks; matching live-adapter integration remains a separate
+check. On older VS Code hosts, compiled-bytecode inspection uses the top DAP
+frame when a selected-stack-frame API is unavailable.

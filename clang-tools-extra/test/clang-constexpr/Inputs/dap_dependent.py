@@ -14,7 +14,7 @@ def send(process, seq, command, arguments=None):
     process.stdin.flush()
 
 
-def receive(process):
+def read_message(process):
     length = None
     while True:
         line = process.stdout.readline()
@@ -28,6 +28,28 @@ def receive(process):
         raise RuntimeError("missing Content-Length")
     return json.loads(process.stdout.read(length))
 
+observations = []
+
+
+def receive(process):
+    while True:
+        message = read_message(process)
+        if message.get("event") == "clangConstexpr/observations":
+            observations.extend(message["body"]["records"])
+            continue
+        if message.get("event") == "clangConstexpr/run":
+            continue
+        return message
+
+
+def has_provenance(name):
+    return any((record["kind"] == "templateInstantiation"
+                and record["name"].startswith(name))
+               or any(frame["name"].startswith(name)
+                      for frame in record.get("templateContext", []))
+               for record in observations)
+
+
 
 adapter, source = sys.argv[1:]
 process = subprocess.Popen(
@@ -40,7 +62,7 @@ send(
     process,
     2,
     "launch",
-    {"program": source, "args": ["-std=c++20"], "stopOnEntry": False},
+    {"program": source, "args": ["-std=c++20"], "stopOnEntry": False, "inspection": {"version": 1, "runId": "dap_dependent.py"}},
 )
 assert receive(process)["command"] == "launch"
 assert receive(process)["event"] == "initialized"
@@ -83,9 +105,9 @@ def frames_at_stop():
 
 
 frames = frames_at_stop()
-assert frames[0]["name"] == "template pattern" and frames[0]["line"] == 3, frames
-assert any(frame["name"].startswith("Foo") for frame in frames)
-assert frames[-1]["name"].startswith("Foo") and frames[-1]["line"] == 5
+assert len(frames) == 1 and frames[0]["name"].endswith("(atomic)"), frames
+assert frames[0]["line"] == 5, frames
+assert has_provenance("Foo"), observations
 print("first-stop=instantiation-true")
 
 for _ in range(8):
@@ -98,9 +120,9 @@ for _ in range(8):
         break
 else:
     raise AssertionError("step over did not advance to Foo<false>")
-assert frames[0]["name"] == "template pattern" and frames[0]["line"] == 3, frames
-assert any(frame["name"].startswith("Foo") for frame in frames)
-assert frames[-1]["name"].startswith("Foo") and frames[-1]["line"] == 6, frames
+assert len(frames) == 1 and frames[0]["name"].endswith("(atomic)"), frames
+assert frames[0]["line"] == 6, frames
+assert has_provenance("Foo"), observations
 assert transient_clears >= 1
 clears_after_foo = transient_clears
 assert any(
@@ -126,9 +148,9 @@ for _ in range(8):
         break
 else:
     raise AssertionError("step in did not advance to the Array instantiation")
-assert frames[0]["name"] == "template pattern" and frames[0]["line"] == 10, frames
-assert any(frame["name"].startswith("Array") for frame in frames)
-assert frames[-1]["name"].startswith("Array") and frames[-1]["line"] == 12
+assert len(frames) == 1 and frames[0]["name"].endswith("(atomic)"), frames
+assert frames[0]["line"] == 12, frames
+assert has_provenance("Array"), observations
 assert transient_clears > clears_after_foo
 clears_at_array = transient_clears
 print("type-first-stop=instantiation")

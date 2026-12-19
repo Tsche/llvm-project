@@ -1,6 +1,7 @@
 add_clang_library(clangConstexprTooling
   Debug.cpp
   Disassembly.cpp
+  Evaluation.cpp
   Expression.cpp
   Instantiation.cpp
   Interpreter.cpp

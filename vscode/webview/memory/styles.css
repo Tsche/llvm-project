@@ -1,0 +1,38 @@
+* { box-sizing: border-box; }
+body { margin: 0; padding: 10px; color: var(--vscode-foreground); background: var(--vscode-sideBar-background); font: 12px/1.5 var(--vscode-font-family); }
+header { position: sticky; top: 0; background: var(--vscode-sideBar-background); padding-bottom: 8px; z-index: 1; border-bottom: 1px solid var(--vscode-panel-border); }
+#status { font-weight: 600; }
+.controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+select, button { color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 1px solid transparent; padding: 3px 6px; font: inherit; border-radius: 3px; }
+select { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button:focus-visible, select:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+h2 { font-size: 11px; color: var(--vscode-descriptionForeground); font-weight: 600; margin: 16px 0 6px; }
+.object { border-bottom: 1px solid var(--vscode-panel-border); padding: 6px 5px; overflow-wrap: anywhere; }
+.object.changed { border-left: 3px solid var(--vscode-editorWarning-foreground); }
+.object.dead { opacity: .7; border-style: dashed; }
+.object-heading { display: flex; gap: 8px; align-items: baseline; cursor: pointer; }
+.object-heading::before { content: "▸"; color: var(--vscode-descriptionForeground); }
+.object[open] > .object-heading::before { content: "▾"; }
+.object-details { margin: 7px 0 5px 18px; }
+.value-preview { margin-left: auto; font-family: var(--vscode-editor-font-family); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
+.type { color: var(--vscode-descriptionForeground); }
+.badge { font-size: 10px; color: var(--vscode-editorWarning-foreground); }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 5px 0; font: 12px/1.5 var(--vscode-editor-font-family); }
+.pointer { display: inline-block; margin-right: 8px; font: inherit; color: var(--vscode-textLink-foreground); background: none; padding: 2px 0; }
+.edit { margin-left: 8px; font-size: 11px; }
+details { clear: both; margin-top: 6px; color: var(--vscode-descriptionForeground); }
+summary { cursor: pointer; }
+footer, #empty, #notice { color: var(--vscode-descriptionForeground); font-size: 11px; }
+footer { border-top: 1px solid var(--vscode-panel-border); padding-top: 10px; margin-top: 14px; }
+.object:focus-visible, summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.object-heading > strong { flex: 0 1 auto; min-width: 2ch; overflow-wrap: anywhere; }
+.type { flex: 0 1 35%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 360px) {
+  body { padding: 6px; }
+  .object-heading { flex-wrap: wrap; gap: 3px 6px; }
+  .value-preview { flex: 1 0 100%; max-width: 100%; margin-left: 15px; }
+  .type { flex-basis: auto; max-width: 65%; }
+  .object-details { margin-left: 8px; }
+}

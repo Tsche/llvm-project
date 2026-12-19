@@ -1,0 +1,25 @@
+{
+  "name": "LLVM constexpr tooling",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "vscode",
+  "workspaceFolder": "/workspaces/llvm2",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/llvm2,type=bind",
+  "postCreateCommand": "bash .devcontainer/dev.sh extension-setup",
+  "remoteEnv": {
+    "PATH": "/workspaces/llvm2/build-devcontainer/bin:${containerEnv:PATH}"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["llvm-vs-code-extensions.vscode-clangd", "ms-vscode.cmake-tools", "openai.chatgpt"],
+      "settings": {
+        "typescript.tsdk": "/opt/constexpr-typescript/node_modules/typescript/lib",
+        "typescript.enablePromptUseWorkspaceTsdk": true,
+        "cmake.sourceDirectory": "${workspaceFolder}/llvm",
+        "cmake.buildDirectory": "${workspaceFolder}/build-devcontainer",
+        "cmake.configureOnOpen": false,
+        "clangd.arguments": ["--compile-commands-dir=${workspaceFolder}/build-devcontainer"],
+        "clang-constexpr.debugAdapterPath": "${workspaceFolder}/build-devcontainer/bin/clang-constexpr-debug"
+      }
+    }
+  }
+}

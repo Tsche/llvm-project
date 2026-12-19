@@ -54,8 +54,9 @@ static bool filterDebugExpressionPoint(void *Opaque, interp::DebugSource Source,
 
 class ExpressionConsumer final : public ASTConsumer {
 public:
-  ExpressionConsumer(APValue &Result, std::string &PrintedResult)
-      : Result(Result), PrintedResult(PrintedResult) {}
+  ExpressionConsumer(APValue &Result, std::string &PrintedResult,
+                     std::string &Error)
+      : Result(Result), PrintedResult(PrintedResult), Error(Error) {}
 
   void HandleTranslationUnit(ASTContext &AST) override {
     for (const Decl *D : AST.getTranslationUnitDecl()->decls()) {
@@ -67,6 +68,13 @@ public:
           Initializer->containsErrors() || Initializer->isValueDependent())
         return;
       if (const APValue *Value = Variable->evaluateValue()) {
+        // Other APValues may borrow declarations or types from this temporary
+        // AST, which is destroyed before evaluateExpression returns.
+        if (!Value->isInt() && !Value->isFloat() && !Value->isFixedPoint()) {
+          Error = "expression result requires temporary AST storage; only "
+                  "integer, floating and fixed-point results are supported";
+          return;
+        }
         Result = *Value;
         llvm::raw_string_ostream Printed(PrintedResult);
         Value->printPretty(Printed, AST.getPrintingPolicy(),
@@ -79,6 +87,7 @@ public:
 private:
   APValue &Result;
   std::string &PrintedResult;
+  std::string &Error;
 };
 
 class ExpressionAction final : public ASTFrontendAction {
@@ -87,9 +96,24 @@ public:
                    APValue &Result, std::string &PrintedResult,
                    std::string &Error, bool &HadErrors)
       : Debugger(Debugger), Result(Result), PrintedResult(PrintedResult),
-        HadErrors(HadErrors), DiagnosticStream(Error),
+        HadErrors(HadErrors), Error(Error), DiagnosticStream(Error),
         DiagnosticPrinter(DiagnosticStream, DiagnosticOpts) {
     DebugSource.Line = ExpressionLine;
+    if (Debugger) {
+      PreviousEvaluationFilter = Debugger->FilterEvaluation;
+      PreviousEvaluationContext = Debugger->EvaluationFilterContext;
+      PreviousPointFilter = Debugger->FilterPoint;
+      PreviousPointContext = Debugger->PointFilterContext;
+    }
+  }
+
+  ~ExpressionAction() override {
+    if (Debugger) {
+      Debugger->FilterEvaluation = PreviousEvaluationFilter;
+      Debugger->EvaluationFilterContext = PreviousEvaluationContext;
+      Debugger->FilterPoint = PreviousPointFilter;
+      Debugger->PointFilterContext = PreviousPointContext;
+    }
   }
 
   bool BeginInvocation(CompilerInstance &CI) override {
@@ -106,12 +130,17 @@ public:
       DebugSource.Sources = &CI.getSourceManager();
       Debugger->FilterPoint = filterDebugExpressionPoint;
       Debugger->PointFilterContext = &DebugSource;
-      Debugger->attach(CI.getASTContext().getInterpContext());
+      ByteCode = &CI.getASTContext().getInterpContext();
+      Debugger->attach(*ByteCode);
     }
-    return std::make_unique<ExpressionConsumer>(Result, PrintedResult);
+    return std::make_unique<ExpressionConsumer>(Result, PrintedResult, Error);
   }
 
   void EndSourceFileAction() override {
+    if (ByteCode) {
+      Debugger->detach(*ByteCode);
+      ByteCode = nullptr;
+    }
     HadErrors = getCompilerInstance().getDiagnostics().hasErrorOccurred();
     DiagnosticStream.flush();
   }
@@ -121,10 +150,16 @@ private:
   APValue &Result;
   std::string &PrintedResult;
   bool &HadErrors;
+  std::string &Error;
   DiagnosticOptions DiagnosticOpts;
   llvm::raw_string_ostream DiagnosticStream;
   TextDiagnosticPrinter DiagnosticPrinter;
   DebugExpressionSource DebugSource;
+  interp::Context *ByteCode = nullptr;
+  interp::DebugState::EvaluationFilter PreviousEvaluationFilter = nullptr;
+  void *PreviousEvaluationContext = nullptr;
+  interp::DebugState::PointFilter PreviousPointFilter = nullptr;
+  void *PreviousPointContext = nullptr;
 };
 } // namespace
 
@@ -145,6 +180,9 @@ bool constexpr_tools::evaluateExpression(
     llvm::StringRef Expression, llvm::ArrayRef<std::string> Arguments,
     llvm::StringRef ResourceDirectory, interp::DebugState *Debugger,
     APValue &Result, std::string &PrintedResult, std::string &Error) {
+  Result = APValue();
+  PrintedResult.clear();
+  Error.clear();
   std::string Declarations;
   llvm::raw_string_ostream Locals(Declarations);
   llvm::StringSet<> Names;

@@ -1,6 +1,7 @@
 //===--- ClangConstexprCov.cpp - constexpr source coverage ----------------===//
 
 #include "ConstexprTooling/Debug.h"
+#include "ConstexprTooling/Evaluation.h"
 #include "ConstexprTooling/Instantiation.h"
 #include "ConstexprTooling/Interpreter.h"
 #include "Coverage.h"
@@ -39,12 +40,14 @@ class CoverageRecorder {
     interp::DebugEvaluation Begin;
     llvm::SmallVector<interp::DebugPoint, 16> Points;
     bool IsFold = false;
+    std::optional<std::string> Value;
   };
 
 public:
   CoverageRecorder(CompilerInstance &Compiler, CoverageReport &Report)
       : Context(Compiler.getASTContext()), Report(Report),
-        Instantiations(Compiler, this, templateInstantiation) {
+        Instantiations(Compiler, this, templateInstantiation),
+        Evaluations(Instantiations) {
     installDebugInterpreter(Debugger);
     Debugger.FilterEvaluation = filterEvaluation;
     Debugger.EvaluationFilterContext = this;
@@ -62,44 +65,48 @@ private:
                                interp::DebugEvaluationMode Mode,
                                interp::DebugSource, bool InConstantContext,
                                bool HasDiagnostics) {
-    return Mode != interp::DebugEvaluationMode::PotentialConstantExpression &&
-           Mode != interp::DebugEvaluationMode::ConstantExpressionUnevaluated &&
+    return EvaluationTracker::isExecutionMode(Mode) &&
            (Mode != interp::DebugEvaluationMode::IgnoreSideEffects ||
             (InConstantContext && HasDiagnostics));
   }
 
   static void trace(void *Opaque, const interp::DebugPoint &Point) {
     auto &Self = *static_cast<CoverageRecorder *>(Opaque);
-    if (!Self.Current || Self.Current->Begin.ID != Point.EvaluationID)
+    auto It = Self.ActiveEvaluations.find(Point.EvaluationID);
+    if (It == Self.ActiveEvaluations.end())
       return;
     interp::DebugPoint Spelled = Point;
     if (const auto *E = dyn_cast_if_present<Expr>(Point.Source.asStmt()))
       Spelled.Source = E->IgnoreUnlessSpelledInSource();
-    Self.Current->Points.push_back(std::move(Spelled));
+    It->second.Points.push_back(std::move(Spelled));
   }
 
   static void evaluation(void *Opaque, const interp::DebugEvaluation &Event) {
     auto &Self = *static_cast<CoverageRecorder *>(Opaque);
     if (Event.Phase == interp::DebugEvaluationPhase::Begin) {
-      assert(!Self.Current && "overlapping constexpr evaluations");
-      Self.Current.emplace();
-      Self.Current->Begin = Event;
-      Self.Current->IsFold = !Event.HasDiagnostics;
+      EvaluationRoot Root = Self.Evaluations.begin(Event);
+      Evaluation &Current = Self.ActiveEvaluations[Event.ID];
+      Current.Begin = Root.Begin;
+      Current.IsFold = Root.IsPreparatory;
       return;
     }
-    if (!Self.Current || Self.Current->Begin.ID != Event.ID)
+    Self.Evaluations.end(Event.ID);
+    auto It = Self.ActiveEvaluations.find(Event.ID);
+    if (It == Self.ActiveEvaluations.end())
       return;
-    if (Self.Current->IsFold) {
+    Evaluation Completed = std::move(It->second);
+    Self.ActiveEvaluations.erase(It);
+    Completed.Value = Event.Value;
+    if (Completed.IsFold) {
       if (Event.Status == interp::DebugEvaluationStatus::Completed &&
           llvm::none_of(Self.Folds, [&](const Evaluation &Fold) {
-            return sameFold(Fold, *Self.Current);
+            return sameFold(Fold, Completed);
           }))
-        Self.Folds.push_back(std::move(*Self.Current));
+        Self.Folds.push_back(std::move(Completed));
     } else {
       std::set<unsigned> ActiveFolds;
-      Self.count(Self.Current->Points, ActiveFolds);
+      Self.count(Completed.Points, ActiveFolds);
     }
-    Self.Current.reset();
   }
 
   static void templateInstantiation(void *Opaque,
@@ -111,23 +118,18 @@ private:
 
   static bool matches(const Evaluation &Fold,
                       llvm::ArrayRef<interp::DebugPoint> Points, size_t Start) {
-    if (Fold.Points.empty() || Start + Fold.Points.size() > Points.size())
-      return false;
-    unsigned FoldDepth = Fold.Points.front().Depth;
-    unsigned PointDepth = Points[Start].Depth;
-    for (size_t I = 0; I != Fold.Points.size(); ++I)
-      if (Fold.Points[I].Source != Points[Start + I].Source ||
-          Fold.Points[I].Operation != Points[Start + I].Operation ||
-          Fold.Points[I].Depth - FoldDepth !=
-              Points[Start + I].Depth - PointDepth)
-        return false;
-    return true;
+    return matchesRecordedPath(
+        llvm::ArrayRef(Fold.Points), Points, Start,
+        [](const interp::DebugPoint &P) -> const interp::DebugPoint & {
+          return P;
+        });
   }
 
   static bool sameFold(const Evaluation &LHS, const Evaluation &RHS) {
-    return LHS.Begin.Source == RHS.Begin.Source &&
+    return LHS.Value && LHS.Value == RHS.Value &&
+           LHS.Begin.Source == RHS.Begin.Source &&
            LHS.Points.size() == RHS.Points.size() &&
-           matches(LHS, RHS.Points, 0);
+           (LHS.Points.empty() || matches(LHS, RHS.Points, 0));
   }
 
   void count(llvm::ArrayRef<interp::DebugPoint> Points,
@@ -154,7 +156,8 @@ private:
   CoverageReport &Report;
   interp::DebugState Debugger;
   TemplateInstantiationTracker Instantiations;
-  std::optional<Evaluation> Current;
+  EvaluationTracker Evaluations;
+  llvm::DenseMap<unsigned, Evaluation> ActiveEvaluations;
   llvm::SmallVector<Evaluation, 4> Folds;
 };
 
@@ -174,13 +177,22 @@ public:
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  llvm::StringRef) override {
     Recorder = std::make_unique<CoverageRecorder>(CI, Report);
-    Recorder->debugger().attach(CI.getASTContext().getInterpContext());
+    ByteCode = &CI.getASTContext().getInterpContext();
+    Recorder->debugger().attach(*ByteCode);
     return std::make_unique<CoverageConsumer>(Recorder->listener());
+  }
+
+  void EndSourceFileAction() override {
+    if (ByteCode) {
+      Recorder->debugger().detach(*ByteCode);
+      ByteCode = nullptr;
+    }
   }
 
 private:
   CoverageReport &Report;
   std::unique_ptr<CoverageRecorder> Recorder;
+  interp::Context *ByteCode = nullptr;
 };
 
 class CoverageActionFactory final : public FrontendActionFactory {

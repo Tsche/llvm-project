@@ -136,11 +136,15 @@ mode = receive(process)
 assert mode["success"] and mode["body"]["granularity"] == "expression"
 sequence += 1
 
+send(process, sequence, "stackTrace", {"threadId": 1})
+sequence += 1
+frames = receive(process)["body"]["stackFrames"]
+assert frames and not frames[0]["name"].endswith("(atomic)"), frames
 send(
     process,
     sequence,
     "evaluate",
-    {"expression": "1 + 2", "frameId": 1, "context": "repl"},
+    {"expression": "1 + 2", "frameId": frames[0]["id"], "context": "repl"},
 )
 debugger_opcodes = []
 while True:

@@ -4,6 +4,11 @@ add_clang_executable(clang-constexpr-debug
   ClangConstexprDebug.cpp
   DAP.cpp
   DAPTransport.cpp
+  Memory.cpp
+  Observation.cpp
+  ObservationStore.cpp
+  SourceLocation.cpp
+  StopHandles.cpp
   Trace.cpp
   TraceFrontend.cpp
   )

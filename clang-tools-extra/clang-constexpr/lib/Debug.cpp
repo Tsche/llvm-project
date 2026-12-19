@@ -10,6 +10,7 @@
 #include "Boolean.h"
 #include "Char.h"
 #include "Context.h"
+#include "Disassembly.h"
 #include "FixedPoint.h"
 #include "Floating.h"
 #include "Function.h"
@@ -26,6 +27,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <utility>
 
 using namespace clang;
@@ -43,6 +45,7 @@ llvm::StringRef clang::interp::debugOperationName(uint32_t Operation) {
 }
 
 void DebugState::attach(Context &ByteCode) {
+  assert(!Attached && "debugger already attached");
   ByteCode.setDebugger(this, [](void *Opaque, const DebugEvent &Event) {
     DebugState &Debug = *static_cast<DebugState *>(Opaque);
     switch (Event.Operation) {
@@ -59,6 +62,28 @@ void DebugState::attach(Context &ByteCode) {
     }
     llvm_unreachable("unknown constant interpreter debug operation");
   });
+  Attached = new Registration{&ByteCode, this};
+  ByteCode.getASTContext().AddDeallocation(
+      [](void *Opaque) {
+        auto *Token = static_cast<Registration *>(Opaque);
+        if (Token->Owner)
+          Token->Owner->detach(*Token->ByteCode);
+        delete Token;
+      },
+      Attached);
+}
+
+DebugState::~DebugState() {
+  if (Attached)
+    detach(*Attached->ByteCode);
+}
+
+void DebugState::detach(Context &ByteCode) {
+  assert(Attached && Attached->ByteCode == &ByteCode &&
+         "detaching a different interpreter context");
+  ByteCode.clearDebugger(this);
+  Attached->Owner = nullptr;
+  Attached = nullptr;
 }
 
 DebugSource::DebugSource(SourceInfo Source)
@@ -100,6 +125,31 @@ std::string DebugStop::getFrameName(unsigned Index) const {
   return {};
 }
 
+bool DebugStop::visitFrameBytecode(unsigned Index, void *Context,
+                                   BytecodeHandler Handler) const {
+  const InterpFrame *F = getFrame(*this, Index);
+  if (!F || !F->getFunction() || !F->getFunction()->hasBody())
+    return false;
+  const Function &Function = *F->getFunction();
+  CodePtr PC = Function.getCodeBegin();
+  for (unsigned Count = 0; PC != Function.getCodeEnd(); ++Count) {
+    if (Count == 4096)
+      return true;
+    CodePtr Next;
+    std::string Bytes;
+    std::string Text =
+        constexpr_tools::disassembleInstruction(Function, PC, Bytes, &Next);
+    if (!Next || Next <= PC)
+      return true;
+    CodePtr SourcePC = PC;
+    SourcePC.read<Opcode>();
+    Handler(Context, PC - Function.getCodeBegin(), F->getSource(SourcePC), Text,
+            Bytes);
+    PC = Next;
+  }
+  return false;
+}
+
 SourceRange DebugStop::getFrameRange(unsigned Index) const {
   if (Index == 0)
     return Source.getRange();
@@ -119,10 +169,17 @@ void DebugStop::visitFrameVariables(unsigned Index, void *Context,
     unsigned Count =
         std::min<unsigned>(FD->getNumParams(), Func->getNumWrittenParams());
     for (unsigned I = 0; I != Count; ++I) {
-      Pointer P = const_cast<InterpFrame *>(F)->getParamPointer(I);
-      Handler(Context,
-              DebugVariable(const_cast<Block *>(P.block()), FD->getParamDecl(I),
-                            DebugVariableKind::Argument));
+      if (Block *Storage = F->getParamBlockIfInitialized(I)) {
+        Handler(Context, DebugVariable(Storage, FD->getParamDecl(I),
+                                       DebugVariableKind::Argument));
+      } else {
+        PrimType Type = Func->getParamDescriptor(I).T;
+        TYPE_SWITCH(Type, {
+          Handler(Context, DebugVariable(const_cast<T *>(&F->getParam<T>(I)),
+                                         FD->getParamDecl(I),
+                                         DebugVariableKind::Argument, Type));
+        });
+      }
     }
   }
 
@@ -130,8 +187,9 @@ void DebugStop::visitFrameVariables(unsigned Index, void *Context,
     for (const Scope::Local &Local : Scope.locals()) {
       const ValueDecl *Declaration = Local.Desc->asValueDecl();
       if (Declaration)
-        Handler(Context, DebugVariable(F->getLocalBlock(Local.Offset),
-                                       Declaration, DebugVariableKind::Local));
+        if (Block *Storage = F->getLocalBlockIfInitialized(Local.Offset))
+          Handler(Context, DebugVariable(Storage, Declaration,
+                                         DebugVariableKind::Local));
     }
   }
 }
@@ -176,174 +234,106 @@ llvm::StringRef DebugVariable::getName() const {
   return Declaration->getName();
 }
 
+DebugSource DebugVariable::getSource() const { return Declaration; }
+
 QualType DebugVariable::getType() const { return Declaration->getType(); }
 
-template <typename T> static void setInteger(Block *B, const APSInt &Value) {
-  constexpr unsigned Size = T::bitWidth() / 8;
-  uint64_t Raw = Value.extOrTrunc(T::bitWidth()).getZExtValue();
-  std::byte Bytes[Size];
-  std::memcpy(Bytes, &Raw, Size);
-  B->deref<T>() = T::bitcastFromMemory(Bytes, T::bitWidth());
+bool DebugVariable::isAlive() const {
+  if (StackType)
+    return true;
+  auto *B = static_cast<Block *>(Storage);
+  if (!B->isInitialized() || B->isDead())
+    return false;
+  Pointer P(B);
+  return P.getLifetime() == Lifetime::Started;
+}
+
+bool DebugVariable::isInitialized() const {
+  if (StackType)
+    return true;
+  auto *B = static_cast<Block *>(Storage);
+  return B->isInitialized() && !B->isDead() && Pointer(B).isInitialized();
+}
+
+static std::optional<bool> initializationState(const Block *B) {
+  if (!B->isInitialized() || B->isDead())
+    return false;
+  Pointer P(const_cast<Block *>(B));
+  const Descriptor *Desc = B->getDescriptor();
+  if (Desc->isPrimitive())
+    return P.isInitialized();
+  if (Desc->isPrimitiveArray() && !Desc->isUnknownSizeArray() && P.isArrayRoot())
+    return P.allElementsInitialized();
+  return std::nullopt;
+}
+
+std::optional<bool> DebugVariable::getInitializationState() const {
+  return StackType ? std::optional(true)
+                   : initializationState(static_cast<const Block *>(Storage));
 }
 
 bool DebugVariable::hasValue() const {
-  auto *B = static_cast<Block *>(Storage);
-  Pointer P(B);
-  return B->isInitialized() && P.getLifetime() == Lifetime::Started &&
-         P.isInitialized();
+  return isAlive() && isInitialized();
 }
 
 bool DebugVariable::getValue(APValue &Value) const {
   if (!hasValue())
     return false;
+  const ASTContext &AST = Declaration->getASTContext();
+  if (StackType) {
+    TYPE_SWITCH(*StackType,
+                Value = static_cast<const T *>(Storage)->toAPValue(AST));
+    return true;
+  }
   auto *B = static_cast<Block *>(Storage);
   const Descriptor *Desc = B->getDescriptor();
   if (!Desc->isPrimitive())
     return false;
-  const ASTContext &AST = Declaration->getASTContext();
   TYPE_SWITCH(Desc->getPrimType(), Value = B->deref<T>().toAPValue(AST));
   return true;
 }
 
-bool DebugVariable::setValue(const APValue &Value) {
-  if (!hasValue())
-    return false;
-  auto *B = static_cast<Block *>(Storage);
-  const Descriptor *Desc = B->getDescriptor();
-  if (!Desc->isPrimitive())
-    return false;
-
-  PrimType Type = Desc->getPrimType();
-  if (Type == PT_Bool && Value.isInt()) {
-    B->deref<Boolean>() = Boolean(!Value.getInt().isZero());
-    return true;
-  }
-  if (Type == PT_Uint8 && Value.isInt()) {
-    B->deref<Char<false>>() = Char<false>(Value.getInt());
-    return true;
-  }
-  if (Type == PT_Sint8 && Value.isInt()) {
-    B->deref<Char<true>>() = Char<true>(Value.getInt());
-    return true;
-  }
-  if (Value.isInt()) {
-    const APSInt &Integer = Value.getInt();
-    switch (Type) {
-    case PT_Sint16:
-      setInteger<Integral<16, true>>(B, Integer);
-      return true;
-    case PT_Uint16:
-      setInteger<Integral<16, false>>(B, Integer);
-      return true;
-    case PT_Sint32:
-      setInteger<Integral<32, true>>(B, Integer);
-      return true;
-    case PT_Uint32:
-      setInteger<Integral<32, false>>(B, Integer);
-      return true;
-    case PT_Sint64:
-      setInteger<Integral<64, true>>(B, Integer);
-      return true;
-    case PT_Uint64:
-      setInteger<Integral<64, false>>(B, Integer);
-      return true;
-    case PT_IntAPS:
-      B->deref<IntegralAP<true>>().copy(
-          Integer.extOrTrunc(B->deref<IntegralAP<true>>().bitWidth()));
-      return true;
-    case PT_IntAP:
-      B->deref<IntegralAP<false>>().copy(
-          Integer.extOrTrunc(B->deref<IntegralAP<false>>().bitWidth()));
-      return true;
-    default:
-      break;
-    }
-  }
-  if (Type == PT_Float && Value.isFloat()) {
-    B->deref<Floating>().copy(Value.getFloat());
-    return true;
-  }
-  return false;
-}
-
-bool DebugVariable::readValueBytes(
-    llvm::SmallVectorImpl<uint8_t> &Bytes) const {
-  if (!hasValue())
-    return false;
-  auto *B = static_cast<Block *>(Storage);
-  const Descriptor *Desc = B->getDescriptor();
-  unsigned Size = Desc->getSize();
-  if (Size == 0)
-    return false;
-  Bytes.resize(Size);
-  std::memcpy(Bytes.data(), B->data(), Size);
-  return true;
-}
-
-uintptr_t DebugVariable::getMemoryAddress() const {
-  return reinterpret_cast<uintptr_t>(static_cast<Block *>(Storage)->data());
-}
-
-std::string DebugStackValue::getTypeName() const {
-  static constexpr llvm::StringLiteral Names[] = {
-      "sint8",  "uint8",       "sint16", "uint16",  "sint32",
-      "uint32", "sint64",      "uint64", "uint-ap", "int-ap",
-      "bool",   "fixed-point", "float",  "pointer", "member-pointer"};
-  return Names[static_cast<unsigned>(Type)].str();
-}
-
-std::string DebugStackValue::getValueText() const {
-  std::string Text;
-  llvm::raw_string_ostream OS(Text);
-  TYPE_SWITCH(Type, OS << *static_cast<const T *>(Storage));
-  return Text;
-}
-
-bool DebugStackValue::isWritable() const {
-  return isIntegerOrBoolType(Type) || Type == PT_Float;
-}
-
-bool DebugStackValue::getValue(const ASTContext &AST, APValue &Value) const {
-  TYPE_SWITCH(Type, Value = static_cast<const T *>(Storage)->toAPValue(AST));
-  return true;
-}
-
-bool DebugStackValue::setValue(const APValue &Value) const {
+static bool setScalarValue(PrimType Type, void *Storage, const APValue &Value) {
   if (Type == PT_Bool && Value.isInt()) {
     *static_cast<Boolean *>(Storage) = Boolean(!Value.getInt().isZero());
     return true;
   }
   if (Type == PT_Uint8 && Value.isInt()) {
-    *static_cast<Char<false> *>(Storage) = Char<false>(Value.getInt());
+    *static_cast<Char<false> *>(Storage) =
+        Char<false>(Value.getInt().extOrTrunc(8));
     return true;
   }
   if (Type == PT_Sint8 && Value.isInt()) {
-    *static_cast<Char<true> *>(Storage) = Char<true>(Value.getInt());
+    *static_cast<Char<true> *>(Storage) =
+        Char<true>(Value.getInt().extOrTrunc(8));
     return true;
   }
   if (Value.isInt()) {
     const APSInt &Integer = Value.getInt();
     switch (Type) {
     case PT_Sint16:
-      *static_cast<Integral<16, true> *>(Storage) = Integral<16, true>(Integer);
+      *static_cast<Integral<16, true> *>(Storage) =
+          Integral<16, true>(Integer.extOrTrunc(16));
       return true;
     case PT_Uint16:
       *static_cast<Integral<16, false> *>(Storage) =
-          Integral<16, false>(Integer);
+          Integral<16, false>(Integer.extOrTrunc(16));
       return true;
     case PT_Sint32:
-      *static_cast<Integral<32, true> *>(Storage) = Integral<32, true>(Integer);
+      *static_cast<Integral<32, true> *>(Storage) =
+          Integral<32, true>(Integer.extOrTrunc(32));
       return true;
     case PT_Uint32:
       *static_cast<Integral<32, false> *>(Storage) =
-          Integral<32, false>(Integer);
+          Integral<32, false>(Integer.extOrTrunc(32));
       return true;
     case PT_Sint64:
-      *static_cast<Integral<64, true> *>(Storage) = Integral<64, true>(Integer);
+      *static_cast<Integral<64, true> *>(Storage) =
+          Integral<64, true>(Integer.extOrTrunc(64));
       return true;
     case PT_Uint64:
       *static_cast<Integral<64, false> *>(Storage) =
-          Integral<64, false>(Integer);
+          Integral<64, false>(Integer.extOrTrunc(64));
       return true;
     case PT_IntAPS:
       static_cast<IntegralAP<true> *>(Storage)->copy(Integer.extOrTrunc(
@@ -364,9 +354,83 @@ bool DebugStackValue::setValue(const APValue &Value) const {
   return false;
 }
 
-void DebugStackValue::readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes) const {
+bool DebugVariable::setValue(const APValue &Value) {
+  if (!hasValue())
+    return false;
+  if (StackType)
+    return setScalarValue(*StackType, Storage, Value);
+  auto *B = static_cast<Block *>(Storage);
+  const Descriptor *Desc = B->getDescriptor();
+  if (!Desc->isPrimitive())
+    return false;
+
+  return setScalarValue(Desc->getPrimType(), B->data(), Value);
+}
+
+bool DebugVariable::readValueBytes(llvm::SmallVectorImpl<uint8_t> &Bytes,
+                                   size_t Limit) const {
+  if (!hasValue())
+    return false;
+  if (StackType) {
+    Bytes.resize(std::min(getStorageSize(), Limit));
+    std::memcpy(Bytes.data(), Storage, Bytes.size());
+    return true;
+  }
+  auto *B = static_cast<Block *>(Storage);
+  const Descriptor *Desc = B->getDescriptor();
+  // Aggregate storage can contain uninitialized subobjects and metadata.
+  if (!Desc->isPrimitive())
+    return false;
+  unsigned Size = Desc->getSize();
+  if (Size == 0)
+    return false;
+  Size = std::min<size_t>(Size, Limit);
   Bytes.resize(Size);
-  std::memcpy(Bytes.data(), Storage, Size);
+  std::memcpy(Bytes.data(), B->data(), Size);
+  return true;
+}
+
+uintptr_t DebugVariable::getMemoryAddress() const {
+  if (StackType)
+    return reinterpret_cast<uintptr_t>(Storage);
+  return reinterpret_cast<uintptr_t>(static_cast<Block *>(Storage)->data());
+}
+
+std::string DebugStackValue::getTypeName() const {
+  static constexpr llvm::StringLiteral Names[] = {
+      "sint8",   "uint8",   "sint16",         "uint16",
+      "sint32",  "uint32",  "sint64",         "uint64",
+      "uint-ap", "int-ap",  "bool",           "fixed-point",
+      "float",   "pointer", "member-pointer", "reflection"};
+  static_assert(std::size(Names) == PT_Reflect + 1,
+                "update debugger names when adding a primitive type");
+  return Names[static_cast<unsigned>(Type)].str();
+}
+
+std::string DebugStackValue::getValueText() const {
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  TYPE_SWITCH(Type, OS << *static_cast<const T *>(Storage));
+  return Text;
+}
+
+bool DebugStackValue::isWritable() const {
+  return isIntegerOrBoolType(Type) || Type == PT_Float;
+}
+
+bool DebugStackValue::getValue(const ASTContext &AST, APValue &Value) const {
+  TYPE_SWITCH(Type, Value = static_cast<const T *>(Storage)->toAPValue(AST));
+  return true;
+}
+
+bool DebugStackValue::setValue(const APValue &Value) const {
+  return setScalarValue(Type, Storage, Value);
+}
+
+void DebugStackValue::readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes,
+                                size_t Limit) const {
+  Bytes.resize(std::min(Size, Limit));
+  std::memcpy(Bytes.data(), Storage, Bytes.size());
 }
 
 uintptr_t DebugStackValue::getMemoryAddress() const {
@@ -374,6 +438,12 @@ uintptr_t DebugStackValue::getMemoryAddress() const {
 }
 
 DebugSource DebugAllocation::getSource() const { return Source; }
+
+std::optional<bool> DebugAllocation::getInitializationState() const {
+  if (!Alive)
+    return std::nullopt;
+  return initializationState(static_cast<const Block *>(Storage));
+}
 
 std::string DebugAllocation::getFormName() const {
   if (!Alive)
@@ -389,15 +459,114 @@ std::string DebugAllocation::getFormName() const {
   llvm_unreachable("unknown allocation form");
 }
 
-void DebugAllocation::readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes) const {
+void DebugAllocation::readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes,
+                                size_t Limit) const {
+  if (!Alive) {
+    Bytes.clear();
+    return;
+  }
   const auto *B = static_cast<const Block *>(Storage);
-  unsigned Size = B->getDescriptor()->getSize();
+  if (!B->isInitialized() || !B->getDescriptor()->isPrimitive()) {
+    Bytes.clear();
+    return;
+  }
+  Pointer P(const_cast<Block *>(B));
+  if (P.getLifetime() != Lifetime::Started || !P.isInitialized()) {
+    Bytes.clear();
+    return;
+  }
+  size_t Size = std::min(getStorageSize(), Limit);
   Bytes.resize(Size);
   std::memcpy(Bytes.data(), B->data(), Size);
 }
 
 uintptr_t DebugAllocation::getMemoryAddress() const {
   return reinterpret_cast<uintptr_t>(static_cast<Block *>(Storage)->data());
+}
+
+static DebugPointerTarget describePointer(const Pointer &P) {
+  if (P.isZero())
+    return {0, 0, true, false};
+  if (!P.isBlockPointer())
+    return {};
+  return {reinterpret_cast<uintptr_t>(P.block()->data()), P.getOffset(), false,
+          P.isLive()};
+}
+
+size_t DebugVariable::getStorageSize() const {
+  if (StackType)
+    return primSize(*StackType);
+  const auto *Desc = static_cast<const Block *>(Storage)->getDescriptor();
+  return Desc->isUnknownSizeArray() ? 0 : Desc->getSize();
+}
+
+std::optional<DebugPointerTarget> DebugVariable::getPointerTarget() const {
+  if (StackType) {
+    if (*StackType != PT_Ptr)
+      return std::nullopt;
+    return describePointer(*static_cast<const Pointer *>(Storage));
+  }
+  const auto *B = static_cast<const Block *>(Storage);
+  if (!hasValue() || !B->getDescriptor()->isPrimitive() ||
+      B->getDescriptor()->getPrimType() != PT_Ptr)
+    return std::nullopt;
+  return describePointer(B->deref<Pointer>());
+}
+
+std::optional<DebugPointerTarget> DebugStackValue::getPointerTarget() const {
+  if (Type != PT_Ptr)
+    return std::nullopt;
+  return describePointer(*static_cast<const Pointer *>(Storage));
+}
+
+size_t DebugAllocation::getStorageSize() const {
+  const auto *Desc = static_cast<const Block *>(Storage)->getDescriptor();
+  return Desc->isUnknownSizeArray() ? 0 : Desc->getSize();
+}
+
+std::string DebugAllocation::getTypeName() const {
+  QualType Type =
+      static_cast<const Block *>(Storage)->getDescriptor()->getType();
+  std::string Name =
+      Type.isNull() ? "<interpreter object>" : Type.getAsString();
+  const auto *Desc = static_cast<const Block *>(Storage)->getDescriptor();
+  if (Desc->isArray() && !Desc->isUnknownSizeArray())
+    Name += "[" + std::to_string(Desc->getNumElems()) + "]";
+  return Name;
+}
+
+std::string DebugAllocation::getValueText() const {
+  if (!Alive)
+    return "<deleted; storage retained by outstanding interpreter pointers>";
+  const auto *B = static_cast<const Block *>(Storage);
+  const auto *Desc = B->getDescriptor();
+  if (!B->isInitialized())
+    return "<uninitialized>";
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  if (Desc->isPrimitive()) {
+    Pointer P(const_cast<Block *>(B));
+    if (P.getLifetime() != Lifetime::Started || !P.isInitialized())
+      return "<uninitialized>";
+    TYPE_SWITCH(Desc->getPrimType(), OS << B->deref<T>());
+  } else if (Desc->isPrimitiveArray() && !Desc->isUnknownSizeArray()) {
+    OS << '[';
+    for (unsigned I = 0, N = std::min(Desc->getNumElems(), 16u); I != N; ++I) {
+      if (I)
+        OS << ", ";
+      Pointer P = Pointer(const_cast<Block *>(B)).atIndex(I);
+      if (P.getLifetime() != Lifetime::Started || !P.isInitialized())
+        OS << "?";
+      else {
+        TYPE_SWITCH(Desc->getPrimType(), OS << P.deref<T>());
+      }
+    }
+    if (Desc->getNumElems() > 16)
+      OS << ", …";
+    OS << ']';
+  } else
+    OS << '<' << getTypeName() << '>';
+  return Text;
 }
 
 static bool consumesReturnValue(uint32_t Operation) {
@@ -416,7 +585,7 @@ getReturnValue(InterpState &S, SourceInfo Source, uint32_t Operation) {
     return std::nullopt;
 
   OptPrimType Prim = S.getContext().classify(E->getType());
-  if (!Prim || isPtrType(*Prim))
+  if (!Prim || isPtrType(*Prim) || S.Stk.peekType() != Prim)
     return std::nullopt;
 
   APValue Value;
@@ -481,7 +650,7 @@ static std::optional<std::string> getRecalledValue(SourceInfo Source,
 }
 
 bool DebugState::shouldStop(const InterpState &S, SourceInfo Current) const {
-  const unsigned Depth = S.Current ? S.Current->getDepth() : 0;
+  const unsigned Depth = S.FrameDepth;
   return shouldStop(Current, Depth);
 }
 
@@ -517,12 +686,13 @@ bool DebugState::atStepPoint(InterpState &S, SourceInfo Current,
   if (AbortRequested)
     return false;
 
-  const unsigned Depth = S.Current ? S.Current->getDepth() : 0;
+  const unsigned Depth = S.FrameDepth;
   std::optional<std::string> ReturnValue =
       getReturnValue(S, Current, Operation);
-  unsigned EvaluationID = EvaluationIDs.lookup(S.EvalID);
-  if (EvaluationID == 0)
+  auto Evaluation = Evaluations.find(&S);
+  if (Evaluation == Evaluations.end() || !Evaluation->second.Visible)
     return true;
+  unsigned EvaluationID = Evaluation->second.Begin.ID;
   bool Visible = !FilterPoint ||
                  FilterPoint(PointFilterContext, Current, S.getASTContext());
   if (OnPoint && Visible) {
@@ -530,7 +700,7 @@ bool DebugState::atStepPoint(InterpState &S, SourceInfo Current,
     Point.Source = Current;
     Point.Instruction = InstructionCount;
     Point.EvaluationInstruction =
-        InstructionCount - EvaluationStartInstructions.lookup(S.EvalID);
+        InstructionCount - Evaluation->second.Begin.Instruction;
     Point.Depth = Depth;
     Point.EvaluationID = EvaluationID;
     Point.Operation = Operation;
@@ -549,23 +719,24 @@ bool DebugState::atStepPoint(InterpState &S, SourceInfo Current,
     OnPoint(PointContext, Point);
   }
 
-  if (!shouldStop(Current, Depth))
+  if (!CheckEveryInstruction && !shouldStop(Current, Depth))
     return true;
   return stopped(S, Current, Operation);
 }
 
 void DebugState::completedStep(InterpState &S, SourceInfo Current,
                                uint32_t Operation, uint64_t Instruction) {
-  if (!OnPointResult || EvaluationIDs.lookup(S.EvalID) == 0)
+  auto Evaluation = Evaluations.find(&S);
+  if (!OnPointResult || Evaluation == Evaluations.end() ||
+      !Evaluation->second.Visible)
     return;
   if (FilterPoint &&
       !FilterPoint(PointFilterContext, Current, S.getASTContext()))
     return;
   if (std::optional<std::string> Value =
           getCompletedValue(S, Current, Operation))
-    OnPointResult(
-        PointResultContext, EvaluationIDs.lookup(S.EvalID), Instruction,
-        Instruction - EvaluationStartInstructions.lookup(S.EvalID), *Value);
+    OnPointResult(PointResultContext, Evaluation->second.Begin.ID, Instruction,
+                  Instruction - Evaluation->second.Begin.Instruction, *Value);
 }
 
 void DebugState::evaluationStarted(InterpState &S, SourceInfo Source) {
@@ -591,84 +762,68 @@ void DebugState::evaluationEnded(InterpState &S, SourceInfo Source,
                                   : Source.asExpr()->getType();
   if (Value && !Type.isNull())
     DisplayValue = Value->getAsString(S.getASTContext(), Type);
-  unsigned ID = EvaluationIDs.lookup(S.EvalID);
-  evaluationEnded(Source, S.EvalID, ID, Status, std::move(DisplayValue));
-  EvaluationIDs.erase(S.EvalID);
-  EvaluationStartInstructions.erase(S.EvalID);
+  auto It = Evaluations.find(&S);
+  assert(It != Evaluations.end() && "evaluation ended without beginning");
+  DebugEvaluation Evaluation = It->second.Begin;
+  bool Visible = It->second.Visible;
+  assert(!EvaluationStack.empty() && EvaluationStack.back() == &S &&
+         "evaluations must end in nesting order");
+  EvaluationStack.pop_back();
+  Evaluations.erase(It);
+  Evaluation.Phase = DebugEvaluationPhase::End;
+  Evaluation.Instruction = InstructionCount;
+  Evaluation.Status = Status;
+  Evaluation.Value = std::move(DisplayValue);
+  if (OnObservedEvaluation)
+    OnObservedEvaluation(ObservedEvaluationContext, Evaluation);
+  if (Visible && OnEvaluation)
+    OnEvaluation(EvaluationContext, Evaluation);
+  else if (!Visible && OnFilteredEvaluation)
+    OnFilteredEvaluation(FilteredEvaluationContext, Evaluation);
 }
 
 void DebugState::evaluationStarted(InterpState &S, DebugEvaluationKind Kind,
                                    DebugEvaluationMode Mode, SourceInfo Source,
                                    bool InConstantContext,
                                    bool HasDiagnostics) {
-  SourceLocation RequiredAt =
-      EvaluationLocation ? EvaluationLocation(EvaluationLocationContext)
-                         : SourceLocation();
-  if (RequiredAt.isInvalid())
-    RequiredAt = Source.getLoc();
-  if (FilterEvaluation &&
-      !FilterEvaluation(EvaluationFilterContext, Kind, Mode, Source,
-                        InConstantContext, HasDiagnostics)) {
-    if (OnFilteredEvaluation) {
-      DebugEvaluation Evaluation;
-      Evaluation.Source = Source;
-      Evaluation.RequiredAt = RequiredAt;
-      Evaluation.Instruction = InstructionCount;
-      Evaluation.ID = ++NextEvaluationID;
-      Evaluation.Kind = Kind;
-      Evaluation.Mode = Mode;
-      Evaluation.HasDiagnostics = HasDiagnostics;
-      FilteredEvaluations[S.EvalID] = std::move(Evaluation);
+  DebugEvaluation Evaluation;
+  Evaluation.Source = Source;
+  Evaluation.RequiredAt = EvaluationLocation
+                              ? EvaluationLocation(EvaluationLocationContext)
+                              : SourceLocation();
+  if (Evaluation.RequiredAt.isInvalid())
+    Evaluation.RequiredAt = Source.getLoc();
+  Evaluation.Instruction = InstructionCount;
+  Evaluation.ID = ++NextEvaluationID;
+  if (!EvaluationStack.empty())
+    Evaluation.ObservedParentID =
+        Evaluations.find(EvaluationStack.back())->second.Begin.ID;
+  for (const InterpState *Parent : llvm::reverse(EvaluationStack)) {
+    const ActiveEvaluation &Active = Evaluations.find(Parent)->second;
+    if (Active.Visible) {
+      Evaluation.ParentID = Active.Begin.ID;
+      break;
     }
+  }
+  Evaluation.Kind = Kind;
+  Evaluation.Mode = Mode;
+  Evaluation.HasDiagnostics = HasDiagnostics;
+  bool Visible = Evaluation.ID == InspectEvaluationID || !FilterEvaluation ||
+                 FilterEvaluation(EvaluationFilterContext, Kind, Mode, Source,
+                                  InConstantContext, HasDiagnostics);
+  auto Inserted =
+      Evaluations.try_emplace(&S, ActiveEvaluation{Evaluation, Visible});
+  assert(Inserted.second && "interpreter state already evaluating");
+  (void)Inserted;
+  EvaluationStack.push_back(&S);
+  if (OnObservedEvaluation)
+    OnObservedEvaluation(ObservedEvaluationContext, Evaluation);
+  if (!Visible)
     return;
-  }
-
-  unsigned ID = ++NextEvaluationID;
-  if (OnEvaluation) {
-    DebugEvaluation Evaluation;
-    Evaluation.Source = Source;
-    Evaluation.RequiredAt = RequiredAt;
-    Evaluation.Instruction = InstructionCount;
-    Evaluation.ID = ID;
-    Evaluation.Kind = Kind;
-    Evaluation.Mode = Mode;
-    Evaluation.HasDiagnostics = HasDiagnostics;
+  if (OnEvaluation)
     OnEvaluation(EvaluationContext, Evaluation);
-  }
-  EvaluationIDs[S.EvalID] = ID;
-  EvaluationStartInstructions[S.EvalID] = InstructionCount;
   if (!IsDebuggerCaused)
     stopped(S, Source, DebugPoint::NoOperation);
-}
-
-void DebugState::evaluationEnded(SourceInfo Source, unsigned EvaluationKey,
-                                 unsigned ID, DebugEvaluationStatus Status,
-                                 std::optional<std::string> Value) {
-  if (ID == 0) {
-    auto It = FilteredEvaluations.find(EvaluationKey);
-    if (OnFilteredEvaluation && It != FilteredEvaluations.end()) {
-      DebugEvaluation Evaluation = std::move(It->second);
-      FilteredEvaluations.erase(It);
-      Evaluation.Source = Source;
-      Evaluation.Instruction = InstructionCount;
-      Evaluation.Phase = DebugEvaluationPhase::End;
-      Evaluation.Status = Status;
-      Evaluation.Value = std::move(Value);
-      OnFilteredEvaluation(FilteredEvaluationContext, Evaluation);
-    }
-    return;
-  }
-  if (OnEvaluation) {
-    DebugEvaluation Evaluation;
-    Evaluation.Source = Source;
-    Evaluation.RequiredAt = Source.getLoc();
-    Evaluation.Instruction = InstructionCount;
-    Evaluation.ID = ID;
-    Evaluation.Phase = DebugEvaluationPhase::End;
-    Evaluation.Status = Status;
-    Evaluation.Value = std::move(Value);
-    OnEvaluation(EvaluationContext, Evaluation);
-  }
 }
 
 DebugEvaluationMode clang::interp::getDebugEvaluationMode(const State &S) {
@@ -693,7 +848,7 @@ bool DebugState::stopped(InterpState &S, SourceInfo Current,
   if (!Handler)
     return true;
 
-  const unsigned Depth = S.Current ? S.Current->getDepth() : 0;
+  const unsigned Depth = S.FrameDepth;
   const DebugStopReason Reason = breakpointMatches(Current)
                                      ? DebugStopReason::Breakpoint
                                      : DebugStopReason::Step;

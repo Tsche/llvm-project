@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{CSP_SOURCE}}; script-src 'nonce-{{NONCE}}';">
+  <link rel="stylesheet" href="{{STYLE_URI}}">
+</head>
+<body>
+  <header class="toolbar">
+    <strong>Evaluations</strong>
+    <div class="tools"><button id="back" aria-label="Previous selection" title="Previous selection (Alt+Left)">←</button><button id="root">Root</button><button id="overview">Overview</button><button id="open-editor" aria-label="Open beside source" title="Open beside source">↗</button></div>
+  </header>
+  <section id="empty" class="empty">
+    <h1>Follow an evaluation</h1>
+    <p id="empty-text">Select an underlined expression in your code.</p>
+    <button id="debug" class="primary">Run current file</button>
+  </section>
+  <main id="inspector" hidden>
+    <section class="canvas-panel" aria-label="Evaluation graph">
+      <div class="execution"><span id="trace-status" role="status"></span><button id="follow" aria-pressed="true" title="Follow the current evaluation and breakpoint">Follow evaluation</button></div>
+      <div class="graph-tools">
+        <input id="search" type="search" placeholder="Find in this compilation…" aria-label="Find evaluations in this compilation" maxlength="256">
+        <div class="tools"><button id="vertical" aria-label="Top to bottom layout" title="Top to bottom layout" aria-pressed="false">↓</button><button id="horizontal" aria-label="Left to right layout" title="Left to right layout" aria-pressed="true">→</button><button id="focus" aria-label="Center selected evaluation" title="Center selected evaluation">⊙</button></div>
+      </div>
+      <div id="viewport" class="viewport">
+        <svg id="graph" role="group" aria-label="Recorded evaluation requests. Select a node to reveal its source. Expand nodes to show nested work.">
+          <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z"></path></marker></defs>
+          <g id="scene"><g id="paths"></g><g id="nodes"></g></g>
+        </svg>
+        <div class="zoom-tools"><button id="zoom-out" aria-label="Zoom out">−</button><button id="fit" title="Fit visible graph">Fit</button><button id="zoom-in" aria-label="Zoom in">+</button></div>
+      </div>
+      <div class="graph-status"><span id="graph-count" role="status" title="Long dashes: previous evaluation. Dashed: template context. Dotted: stored result. dN is recorded VM stack depth."></span><span id="zoom">100%</span></div>
+      <div class="depth-legend"><span>Stack depth</span><i class="d0"></i>0<i class="d1"></i>1<i class="d2"></i>2<i class="d3"></i>3<span> · dN labels retain exact depth · ▶ paused</span></div>
+    </section>
+    <aside class="details" aria-label="Selected evaluation">
+      <div class="selection-heading"><span id="focus-kind"></span><span id="status"></span></div>
+      <p id="recording-notice" class="notice"></p>
+      <h1 id="expression"></h1><pre id="result"></pre>
+      <section class="requirement"><h2>Why</h2><p id="reason"></p></section>
+      <button id="source" class="source-link"></button>
+      <div class="recordings"><span id="recording" role="status"></span><div class="tools"><button id="previous" aria-label="Newer recording" title="Newer recording">‹</button><button id="next" aria-label="Older recording" title="Older recording">›</button></div></div>
+      <div class="actions"><button id="replay" class="primary">Debug occurrence</button><button id="copy" title="Copy complete recorded result">Copy result</button></div>
+      <p id="source-status" class="notice"></p>
+      <details class="provenance"><summary>Recording details</summary><p id="purpose"></p><p id="reason-detail"></p><p id="replay-note"></p><strong id="run"></strong><p id="run-detail"></p><div id="notes"></div><p>Edges are recorded requests and template context. Repeated source observations are grouped, not assumed to share a cached evaluation.</p></details>
+    </aside>
+  </main>
+  <script type="module" nonce="{{NONCE}}" src="{{SCRIPT_URI}}"></script>
+</body>
+</html>

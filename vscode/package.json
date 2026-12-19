@@ -31,9 +31,11 @@
     "debugger"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "onDebug:clang-constexpr",
+    "onLanguage:c",
+    "onLanguage:cpp"
   ],
-  "main": "./extension.js",
+  "main": "./dist/src/extension/activate.js",
   "contributes": {
     "commands": [
       {
@@ -70,10 +72,38 @@
         "command": "clang-constexpr.showDisassembly",
         "title": "Show Constexpr Disassembly",
         "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.inspectEvaluations",
+        "title": "Inspect Constant Evaluations Here",
+        "category": "metadbg",
+        "icon": "$(inspect)"
+      },
+      {
+        "command": "clang-constexpr.clearEvaluations",
+        "title": "Clear Evaluation History",
+        "category": "metadbg",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "clang-constexpr.showFunctionBytecode",
+        "title": "Inspect Paused Function\u2019s Compiled Bytecode",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.openEvaluationGraph",
+        "title": "Open Evaluation Graph Beside Source",
+        "category": "metadbg",
+        "icon": "$(open-to-side)"
       }
     ],
     "views": {
       "debug": [
+        {
+          "type": "webview",
+          "id": "clang-constexpr.evaluations",
+          "name": "Evaluation graph"
+        },
         {
           "type": "webview",
           "id": "clang-constexpr.disassembly",
@@ -106,6 +136,29 @@
         },
         {
           "command": "clang-constexpr.openSettings"
+        },
+        {
+          "command": "clang-constexpr.showFunctionBytecode",
+          "when": "debugType == clang-constexpr && debugState == stopped"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "clang-constexpr.inspectEvaluations",
+          "when": "editorLangId == cpp || editorLangId == c",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "clang-constexpr.clearEvaluations",
+          "when": "view == clang-constexpr.evaluations",
+          "group": "navigation"
+        },
+        {
+          "command": "clang-constexpr.openEvaluationGraph",
+          "when": "view == clang-constexpr.evaluations",
+          "group": "navigation"
         }
       ]
     },
@@ -147,7 +200,10 @@
         },
         "clang-constexpr.defaultStepGranularity": {
           "type": "string",
-          "enum": ["expression", "opcode"],
+          "enum": [
+            "expression",
+            "opcode"
+          ],
           "enumDescriptions": [
             "Step between complete source-expression opcode groups.",
             "Step one constexpr interpreter opcode at a time."
@@ -186,7 +242,11 @@
         },
         "clang-constexpr.traceColorMetric": {
           "type": "string",
-          "enum": ["steps", "maximumDepth", "compileTime"],
+          "enum": [
+            "steps",
+            "maximumDepth",
+            "compileTime"
+          ],
           "enumDescriptions": [
             "Color source lines by constexpr bytecode steps.",
             "Color source lines by the maximum constexpr stack depth.",
@@ -198,7 +258,10 @@
         },
         "clang-constexpr.traceCostAggregation": {
           "type": "string",
-          "enum": ["average", "total"],
+          "enum": [
+            "average",
+            "total"
+          ],
           "enumDescriptions": [
             "Color by average cost per evaluation, line visit, or compiler event.",
             "Color by the total attributed cost."
@@ -209,14 +272,17 @@
         },
         "clang-constexpr.traceFoldRecallWeight": {
           "type": "string",
-          "enum": ["once", "reevaluate"],
+          "enum": [
+            "once",
+            "reevaluate"
+          ],
           "enumDescriptions": [
-            "Count the work that created a folded value once; cached recalls only increment the displayed recall counter.",
-            "Weight each cached recall as though the original expression had been evaluated again."
+            "Use the recorded fold step weight; matching recall operations increment a source-range counter.",
+            "Apply the matched fold step count to each source-range recall as an exploratory weight."
           ],
           "default": "once",
           "scope": "resource",
-          "markdownDescription": "Controls how cached fold recalls affect source color weights. The trace always records the actual fold computation only once."
+          "markdownDescription": "Controls source-range recall weighting. Range matches do not establish cache identity or measure re-execution or cache savings."
         },
         "clang-constexpr.traceStepGreenThreshold": {
           "type": "number",
@@ -322,7 +388,10 @@
               },
               "stepGranularity": {
                 "type": "string",
-                "enum": ["expression", "opcode"],
+                "enum": [
+                  "expression",
+                  "opcode"
+                ],
                 "default": "expression",
                 "description": "Step by complete source expressions or individual constexpr interpreter opcodes."
               },
@@ -376,5 +445,27 @@
         ]
       }
     ]
-  }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.webview.json --noEmit",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.webview.json",
+    "watch": "npm run build && node dist/scripts/watch.js",
+    "test": "npm run build && node --test dist/test/*/*.test.js",
+    "check": "npm run typecheck && npm run build && node dist/scripts/check.js",
+    "vscode:prepublish": "npm run check",
+    "clean": "tsc -b tsconfig.json tsconfig.webview.json --clean"
+  },
+  "devDependencies": {
+    "@types/node": "18.19.86",
+    "@types/vscode": "1.75.0",
+    "typescript": "5.8.3"
+  },
+  "files": [
+    "dist/src/**",
+    "dist/browser/**",
+    "webview/*/index.html",
+    "webview/*/styles.css",
+    "README.md",
+    "EVALUATION_GRAPHS.md"
+  ]
 }

@@ -112,6 +112,12 @@ public:
     return B;
   };
 
+  /// Inspect local storage without constructing a not-yet-active block.
+  Block *getLocalBlockIfInitialized(unsigned Offset) const {
+    Block *B = localBlock(Offset);
+    return B->isInitialized() ? B : nullptr;
+  }
+
   /// Returns the value of an argument.
   template <typename T> const T &getParam(unsigned Index) const {
     Block *ArgBlock = argBlock(Index);
@@ -127,6 +133,12 @@ public:
 
   /// Returns a pointer to an argument - lazily creates a block.
   Pointer getParamPointer(unsigned Offset);
+
+  /// Inspect a materialized argument without copying its stack value.
+  Block *getParamBlockIfInitialized(unsigned Index) const {
+    Block *B = argBlock(Index);
+    return B->isInitialized() ? B : nullptr;
+  }
 
   bool hasThisPointer() const { return FuncFlags & HasThisFlag; }
 

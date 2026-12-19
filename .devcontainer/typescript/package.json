@@ -1,0 +1,11 @@
+{
+  "name": "constexpr-extension-tooling",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Preinstalled tooling for the extension's TypeScript migration",
+  "dependencies": {
+    "@types/node": "18.19.86",
+    "@types/vscode": "1.75.0",
+    "typescript": "5.8.3"
+  }
+}

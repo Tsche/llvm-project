@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{CSP_SOURCE}}; script-src 'nonce-{{NONCE}}';">
+  <link rel="stylesheet" href="{{STYLE_URI}}">
+</head>
+<body>
+  <header>
+    <div id="status" role="status">Pause constant evaluation to inspect memory.</div>
+    <div class="controls">
+      <label>Region <select id="region"><option value="all">All regions</option><option value="frames">Frame storage</option><option value="operand">Operand stack</option><option value="allocation">Dynamic allocations</option></select></label>
+      <label><input type="checkbox" id="bytes"> Interpreter bytes</label>
+    </div>
+  </header>
+  <p id="notice"></p>
+  <main id="content"></main>
+  <div id="empty">No objects in this region at this stop.</div>
+  <footer>Byte details describe interpreter host storage, not target ABI memory. Object links are valid for this stop only. Deleted allocations are shown only while retained by interpreter pointers.</footer>
+  <script type="module" nonce="{{NONCE}}" src="{{SCRIPT_URI}}"></script>
+</body>
+</html>

@@ -69,6 +69,13 @@ enum class DebugStopReason : uint8_t { Step, Breakpoint };
 enum class DebugAction : uint8_t { ContinueEvaluation, AbortEvaluation };
 enum class DebugVariableKind : uint8_t { Local, Argument };
 
+struct DebugPointerTarget {
+  uintptr_t Address = 0;
+  unsigned Offset = 0;
+  bool Null = false;
+  bool Alive = true;
+};
+
 /// Stable textual name of a constexpr interpreter opcode. Returns an empty
 /// string for NoOperation or an opcode unknown to this build.
 llvm::StringRef debugOperationName(uint32_t Operation);
@@ -78,23 +85,36 @@ llvm::StringRef debugOperationName(uint32_t Operation);
 class DebugVariable final {
 public:
   llvm::StringRef getName() const;
+  DebugSource getSource() const;
   QualType getType() const;
   DebugVariableKind getKind() const { return Kind; }
+  bool isAlive() const;
+  bool isInitialized() const;
+  /// Full initialization is unknown for unsupported aggregate layouts.
+  std::optional<bool> getInitializationState() const;
   bool hasValue() const;
   bool getValue(APValue &Value) const;
   bool setValue(const APValue &Value);
-  bool readValueBytes(llvm::SmallVectorImpl<uint8_t> &Bytes) const;
+  bool readValueBytes(llvm::SmallVectorImpl<uint8_t> &Bytes,
+                      size_t Limit = 256) const;
   uintptr_t getMemoryAddress() const;
+  size_t getStorageSize() const;
+  std::optional<DebugPointerTarget> getPointerTarget() const;
 
 private:
   friend struct DebugStop;
   DebugVariable(void *Storage, const ValueDecl *Declaration,
-                DebugVariableKind Kind)
-      : Storage(Storage), Declaration(Declaration), Kind(Kind) {}
+                DebugVariableKind Kind,
+                std::optional<PrimType> StackType = std::nullopt)
+      : Storage(Storage), Declaration(Declaration), Kind(Kind),
+        StackType(StackType) {}
 
   void *Storage;
   const ValueDecl *Declaration;
   DebugVariableKind Kind;
+  // An unmaterialized scalar argument already lives on the operand stack.
+  // Inspect it there instead of constructing a parameter block.
+  std::optional<PrimType> StackType;
 };
 
 class DebugStackValue final {
@@ -105,8 +125,11 @@ public:
   bool isWritable() const;
   bool getValue(const ASTContext &AST, APValue &Value) const;
   bool setValue(const APValue &Value) const;
-  void readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes) const;
+  void readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes,
+                 size_t Limit = 256) const;
   uintptr_t getMemoryAddress() const;
+  size_t getStorageSize() const { return Size; }
+  std::optional<DebugPointerTarget> getPointerTarget() const;
 
 private:
   friend struct DebugStop;
@@ -123,8 +146,13 @@ public:
   DebugSource getSource() const;
   std::string getFormName() const;
   bool isAlive() const { return Alive; }
-  void readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes) const;
+  std::optional<bool> getInitializationState() const;
+  void readBytes(llvm::SmallVectorImpl<uint8_t> &Bytes,
+                 size_t Limit = 256) const;
   uintptr_t getMemoryAddress() const;
+  size_t getStorageSize() const;
+  std::string getTypeName() const;
+  std::string getValueText() const;
 
 private:
   friend struct DebugStop;
@@ -166,6 +194,10 @@ struct DebugEvaluation {
   /// Number of bytecode instructions dispatched before this event.
   uint64_t Instruction = 0;
   unsigned ID = 0;
+  /// Enclosing observed evaluation, or zero for a translation-unit root.
+  unsigned ParentID = 0;
+  /// Immediate enclosing root, including roots hidden by presentation filters.
+  unsigned ObservedParentID = 0;
   DebugEvaluationKind Kind = DebugEvaluationKind::Expression;
   DebugEvaluationMode Mode = DebugEvaluationMode::ConstantExpression;
   DebugEvaluationPhase Phase = DebugEvaluationPhase::Begin;
@@ -203,6 +235,8 @@ struct DebugStop {
   using VariableHandler = void (*)(void *, const DebugVariable &);
   using StackHandler = void (*)(void *, const DebugStackValue &);
   using AllocationHandler = void (*)(void *, const DebugAllocation &);
+  using BytecodeHandler = void (*)(void *, uint64_t, DebugSource,
+                                   llvm::StringRef, llvm::StringRef);
 
   DebugSource Source;
   const InterpFrame *Frame = nullptr;
@@ -218,12 +252,17 @@ struct DebugStop {
                            VariableHandler Handler) const;
   void visitStack(void *Context, StackHandler Handler) const;
   void visitAllocations(void *Context, AllocationHandler Handler) const;
+  /// Visit a compiled frame's instructions, including unexecuted branches.
+  /// Returns true if the instruction limit truncated the listing.
+  bool visitFrameBytecode(unsigned Index, void *Context,
+                          BytecodeHandler Handler) const;
 };
 
 /// Synchronous debugger state for the bytecode constant evaluator.
 class DebugState final {
 public:
   DebugState() = default;
+  ~DebugState();
   DebugState(const DebugState &) = delete;
   DebugState &operator=(const DebugState &) = delete;
   using InterpreterHandler = bool (*)(DebugState &, InterpState &);
@@ -239,6 +278,8 @@ public:
   using EvaluationLocationHandler = SourceLocation (*)(void *);
 
   void attach(Context &ByteCode);
+  /// Detach while ByteCode is still alive, before destroying callback state.
+  void detach(Context &ByteCode);
 
   void step(DebugStepKind Kind, DebugSource Current, unsigned Depth,
             bool StopAtCurrentInstruction = false) {
@@ -273,6 +314,9 @@ public:
 
   DebugStepKind StepKind = DebugStepKind::Continue;
   InterpreterHandler Interpreter = nullptr;
+  /// Let a frontend with its own breakpoint resolver inspect instructions
+  /// outside the current step range. It must apply shouldStop for steps.
+  bool CheckEveryInstruction = false;
   bool WantsDisassembly = false;
   DebugSource StartSource;
   unsigned StartDepth = 0;
@@ -288,6 +332,11 @@ public:
   void *EvaluationFilterContext = nullptr;
   EvaluationHandler OnEvaluation = nullptr;
   void *EvaluationContext = nullptr;
+  /// Unfiltered, balanced root notifications for indexing and replay.
+  EvaluationHandler OnObservedEvaluation = nullptr;
+  void *ObservedEvaluationContext = nullptr;
+  /// Inspect a selected otherwise-filtered root during re-execution.
+  unsigned InspectEvaluationID = 0;
   /// Receives completed evaluations rejected by FilterEvaluation. This does
   /// not make their operations debugger-visible or bypass cached results.
   EvaluationHandler OnFilteredEvaluation = nullptr;
@@ -296,18 +345,29 @@ public:
   void *EvaluationLocationContext = nullptr;
 
 private:
+  // ASTContext owns this token and invalidates it before Context destruction.
+  // This covers failed frontend startup, which skips EndSourceFileAction.
+  struct Registration {
+    Context *ByteCode;
+    DebugState *Owner;
+  };
+  Registration *Attached = nullptr;
+
   void evaluationStarted(InterpState &S, DebugEvaluationKind Kind,
                          DebugEvaluationMode Mode, SourceInfo Source,
                          bool InConstantContext, bool HasDiagnostics);
-  void evaluationEnded(SourceInfo Source, unsigned EvaluationKey, unsigned ID,
-                       DebugEvaluationStatus Status,
-                       std::optional<std::string> Value);
+
   bool stopped(InterpState &S, SourceInfo Current, uint32_t Operation);
 
   llvm::SmallVector<DebugSource, 4> Breakpoints;
-  llvm::DenseMap<unsigned, DebugEvaluation> FilteredEvaluations;
-  llvm::DenseMap<unsigned, unsigned> EvaluationIDs;
-  llvm::DenseMap<unsigned, uint64_t> EvaluationStartInstructions;
+  struct ActiveEvaluation {
+    DebugEvaluation Begin;
+    bool Visible;
+  };
+  // EvalID identifies VM object lifetimes, not debugger roots. Some entry
+  // points reuse it, so key active roots by the live interpreter state.
+  llvm::DenseMap<const InterpState *, ActiveEvaluation> Evaluations;
+  llvm::SmallVector<const InterpState *, 4> EvaluationStack;
   bool AbortRequested = false;
   unsigned NextEvaluationID = 0;
   uint64_t InstructionCount = 0;

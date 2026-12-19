@@ -23,6 +23,8 @@ namespace constexpr_tools {
 std::string printVariable(ASTContext &AST,
                           const interp::DebugVariable &Variable);
 
+/// Export only scalar APValues independent of the temporary compiler AST.
+/// Pointer, reference and aggregate results are rejected before AST teardown.
 bool evaluateExpression(ASTContext &AST,
                         llvm::ArrayRef<interp::DebugVariable> Variables,
                         llvm::StringRef Expression,

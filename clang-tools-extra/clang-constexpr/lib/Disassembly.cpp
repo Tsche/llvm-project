@@ -7,14 +7,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "Disassembly.h"
-#include "Context.h"
 #include "FixedPoint.h"
 #include "Floating.h"
 #include "Function.h"
 #include "IntegralAP.h"
 #include "InterpState.h"
 #include "Opcode.h"
-#include "Program.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
@@ -33,15 +31,15 @@ static void recordBytes(llvm::SmallVectorImpl<bool> &Padding, size_t Size) {
   Padding.append(align(Size) - Size, true);
 }
 
-template <typename T> static std::string printArg(Program &P, CodePtr &PC) {
+template <typename T> static std::string printArg(CodePtr &PC) {
   assert(CurrentPadding);
   llvm::SmallVectorImpl<bool> &Padding = *CurrentPadding;
   if constexpr (std::is_pointer_v<T>) {
-    recordBytes(Padding, sizeof(uint32_t));
-    uint32_t ID = PC.read<uint32_t>();
+    recordBytes(Padding, sizeof(uintptr_t));
+    uintptr_t Address = PC.read<uintptr_t>();
     std::string Result;
     llvm::raw_string_ostream OS(Result);
-    OS << reinterpret_cast<T>(P.getNativePointer(ID));
+    OS << reinterpret_cast<const void *>(Address);
     return Result;
   } else {
     recordBytes(Padding, sizeof(T));
@@ -60,7 +58,7 @@ template <typename T> static std::string printArg(Program &P, CodePtr &PC) {
   }
 }
 
-template <> std::string printArg<Floating>(Program &, CodePtr &PC) {
+template <> std::string printArg<Floating>(CodePtr &PC) {
   assert(CurrentPadding);
   llvm::SmallVectorImpl<bool> &Padding = *CurrentPadding;
   auto Sem = Floating::deserializeSemantics(*PC);
@@ -93,17 +91,17 @@ static std::string printIntegralAP(CodePtr &PC,
   return Text;
 }
 
-template <> std::string printArg<IntegralAP<false>>(Program &, CodePtr &PC) {
+template <> std::string printArg<IntegralAP<false>>(CodePtr &PC) {
   assert(CurrentPadding);
   return printIntegralAP<false>(PC, *CurrentPadding);
 }
 
-template <> std::string printArg<IntegralAP<true>>(Program &, CodePtr &PC) {
+template <> std::string printArg<IntegralAP<true>>(CodePtr &PC) {
   assert(CurrentPadding);
   return printIntegralAP<true>(PC, *CurrentPadding);
 }
 
-template <> std::string printArg<FixedPoint>(Program &, CodePtr &PC) {
+template <> std::string printArg<FixedPoint>(CodePtr &PC) {
   assert(CurrentPadding);
   llvm::SmallVectorImpl<bool> &Padding = *CurrentPadding;
   auto Result = FixedPoint::deserialize(*PC);
@@ -115,21 +113,12 @@ template <> std::string printArg<FixedPoint>(Program &, CodePtr &PC) {
   return Text;
 }
 
-template <typename T>
-static std::string printArg(Program &P, CodePtr &PC,
-                            llvm::SmallVectorImpl<bool> &Padding) {
-  llvm::SmallVectorImpl<bool> *PreviousPadding = CurrentPadding;
-  CurrentPadding = &Padding;
-  std::string Result = printArg<T>(P, PC);
-  CurrentPadding = PreviousPadding;
-  return Result;
-}
 } // namespace
 
 std::string
-constexpr_tools::disassembleInstruction(InterpState &State,
-                                        const Function &BytecodeFunction,
-                                        CodePtr PC, std::string &Bytes) {
+constexpr_tools::disassembleInstruction(const Function &BytecodeFunction,
+                                        CodePtr PC, std::string &Bytes,
+                                        CodePtr *Next) {
   if (!PC || !(PC >= BytecodeFunction.getCodeBegin()) ||
       PC == BytecodeFunction.getCodeEnd() ||
       !(BytecodeFunction.getCodeEnd() >= PC))
@@ -143,7 +132,6 @@ constexpr_tools::disassembleInstruction(InterpState &State,
   CodePtr Start = PC;
   recordBytes(Text.ByteIsPadding, sizeof(Opcode));
   Opcode Op = PC.read<Opcode>();
-  Program &P = State.getContext().getProgram();
   llvm::SmallVectorImpl<bool> *PreviousPadding = CurrentPadding;
   CurrentPadding = &Text.ByteIsPadding;
   switch (Op) {
@@ -152,6 +140,9 @@ constexpr_tools::disassembleInstruction(InterpState &State,
 #undef GET_DISASM
   }
   CurrentPadding = PreviousPadding;
+
+  if (Next)
+    *Next = PC;
 
   std::string Result = Text.Op;
   for (const std::string &Arg : Text.Args)

@@ -19,9 +19,9 @@ class CodePtr;
 
 namespace clang::constexpr_tools {
 
-std::string disassembleInstruction(interp::InterpState &State,
-                                   const interp::Function &BytecodeFunction,
-                                   interp::CodePtr PC, std::string &Bytes);
+std::string disassembleInstruction(const interp::Function &BytecodeFunction,
+                                   interp::CodePtr PC, std::string &Bytes,
+                                   interp::CodePtr *Next = nullptr);
 
 } // namespace clang::constexpr_tools
 

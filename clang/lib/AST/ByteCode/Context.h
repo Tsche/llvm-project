@@ -37,6 +37,8 @@ enum PrimType : uint8_t;
 struct EvalSettings;
 
 enum class DebugOperation : uint8_t {
+  /// Execute bytecode starting at State.PC and return its success status.
+  /// Also used to resume speculative execution within the current function.
   Interpret,
   EvaluationStarted,
   EvaluationEnded,
@@ -47,6 +49,7 @@ struct DebugEvent {
   InterpState &State;
   SourceInfo Source;
   bool Invalid = false;
+  /// Borrowed until the synchronous EvaluationEnded callback returns.
   const APValue *Value = nullptr;
 };
 
@@ -134,12 +137,19 @@ public:
   ASTContext &getASTContext() const { return Ctx; }
 
   /// Installs a synchronous debugger event handler. The caller must keep the
-  /// opaque handle alive until this context is destroyed.
+  /// opaque handle alive until this context is destroyed or clearDebugger()
+  /// is called. Events and their payloads are borrowed only for the callback.
   void setDebugger(void *Data, DebugEventHandler Handler) {
     assert(!OnDebugEvent && "constant interpreter debugger already set");
     assert(Data && Handler);
     DebugData = Data;
     OnDebugEvent = Handler;
+  }
+  /// Detaches the registered owner between synchronous callbacks.
+  void clearDebugger(void *Data) {
+    assert(DebugData == Data && "detaching a different debugger");
+    DebugData = nullptr;
+    OnDebugEvent = nullptr;
   }
   bool hasDebugger() const { return OnDebugEvent != nullptr; }
   bool raiseDebugEvent(const DebugEvent &Event) const {

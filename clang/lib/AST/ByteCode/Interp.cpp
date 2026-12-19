@@ -9,6 +9,7 @@
 #include "Interp.h"
 #include "Compiler.h"
 #include "Function.h"
+#include "InterpControlFlow.h"
 #include "InterpFrame.h"
 #include "InterpShared.h"
 #include "InterpStack.h"
@@ -59,35 +60,6 @@ static bool validType(QualType T) {
   return !T->isDependentType() && !T->isUndeducedAutoType() &&
          !T->isSpecificBuiltinType(BuiltinType::UnknownAny) &&
          !T->isIncompleteType();
-}
-
-PRESERVE_NONE static bool RetValue(InterpState &S) {
-  llvm::report_fatal_error("Interpreter cannot return values");
-}
-
-//===----------------------------------------------------------------------===//
-// Jmp, Jt, Jf
-//===----------------------------------------------------------------------===//
-
-static bool Jmp(InterpState &S, CodePtr OpPC, int32_t Offset) {
-  S.PC += Offset;
-  return S.noteStep(OpPC);
-}
-
-static bool Jt(InterpState &S, CodePtr OpPC, int32_t Offset) {
-  if (S.Stk.pop<bool>()) {
-    S.PC += Offset;
-    return S.noteStep(OpPC);
-  }
-  return true;
-}
-
-static bool Jf(InterpState &S, CodePtr OpPC, int32_t Offset) {
-  if (!S.Stk.pop<bool>()) {
-    S.PC += Offset;
-    return S.noteStep(OpPC);
-  }
-  return true;
 }
 
 static void diagnoseMissingInitializer(InterpState &S, CodePtr OpPC,
@@ -3780,17 +3752,6 @@ bool TrivialCopy(InterpState &S, CodePtr OpPC, bool Activate,
   return Result;
 }
 
-// FIXME: Would be nice to generate this instead of hardcoding it here.
-[[maybe_unused]] static constexpr bool OpReturns(Opcode Op) {
-  return Op == OP_RetVoid || Op == OP_RetValue || Op == OP_NoRet ||
-         Op == OP_RetSint8 || Op == OP_RetUint8 || Op == OP_RetSint16 ||
-         Op == OP_RetUint16 || Op == OP_RetSint32 || Op == OP_RetUint32 ||
-         Op == OP_RetSint64 || Op == OP_RetUint64 || Op == OP_RetIntAP ||
-         Op == OP_RetIntAPS || Op == OP_RetBool || Op == OP_RetFixedPoint ||
-         Op == OP_RetPtr || Op == OP_RetMemberPtr || Op == OP_RetFloat ||
-         Op == OP_RetReflect || Op == OP_EndSpeculation;
-}
-
 #if USE_TAILCALLS
 PRESERVE_NONE static bool InterpNext(InterpState &S);
 #endif
@@ -3869,6 +3830,10 @@ PRESERVE_NONE bool BCP(InterpState &S, CodePtr OpPC, int32_t Offset,
     // Ignore diagnostics during speculative execution.
     PushIgnoreDiags(S);
     auto _ = llvm::scope_exit([&]() { PopIgnoreDiags(S); });
+
+    // Continue at the current PC: Interpret() would restart the function.
+    if (LLVM_UNLIKELY(S.getContext().hasDebugger()))
+      return S.getContext().raiseDebugEvent({DebugOperation::Interpret, S, {}});
 
 #if USE_TAILCALLS
     auto Op = S.PC.read<Opcode>();

@@ -1,11 +1,22 @@
 //===--- DAP.cpp - Constexpr debug adapter protocol server ---------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 
 #include "DAP.h"
 #include "ConstexprTooling/Debug.h"
+#include "ConstexprTooling/Evaluation.h"
 #include "ConstexprTooling/Expression.h"
 #include "ConstexprTooling/Instantiation.h"
 #include "ConstexprTooling/Interpreter.h"
 #include "DAPTransport.h"
+#include "Observation.h"
+#include "Replay.h"
+#include "StopHandles.h"
+#include "Memory.h"
 #include "clang/AST/APValue.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
@@ -25,12 +36,15 @@
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Base64.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -54,6 +68,10 @@ struct LaunchConfiguration {
   bool SkipTemplateInstantiations = false;
   bool StepByOpcode = false;
   bool EmitOpcodes = false;
+  bool Inspection = false;
+  std::string RunID;
+  unsigned ObservationLimit = 50000;
+  std::optional<ReplayPoint> ReplayTarget;
 };
 
 static bool isInternalStepOperation(uint32_t Operation) {
@@ -77,15 +95,23 @@ public:
     while (auto Request = IO.read()) {
       llvm::StringRef Command = Request->getString("command").value_or("");
       if (Command == "initialize") {
-        IO.response(*Request, llvm::json::Object{
-                                  {"supportsConfigurationDoneRequest", true},
-                                  {"supportsTerminateRequest", true},
-                                  {"supportsSetVariable", true},
-                                  {"supportsReadMemoryRequest", true},
-                                  {"supportsEvaluateForHovers", true},
-                                  {"supportsCompletionsRequest", true},
-                                  {"completionTriggerCharacters",
-                                   llvm::json::Array{".", ":", ">"}}});
+        IO.response(
+            *Request,
+            llvm::json::Object{
+                {"supportsConfigurationDoneRequest", true},
+                {"supportsTerminateRequest", true},
+                {"clangConstexpr",
+                 llvm::json::Object{{"version", InspectionProtocolVersion},
+                                    {"observations", true},
+                                    {"replay", "reexecute"},
+                                    {"memoryVersion", 1},
+                                    {"bytecode", true}}},
+                {"supportsSetVariable", true},
+                {"supportsReadMemoryRequest", true},
+                {"supportsEvaluateForHovers", true},
+                {"supportsCompletionsRequest", true},
+                {"completionTriggerCharacters",
+                 llvm::json::Array{".", ":", ">"}}});
       } else if (Command == "launch") {
         if (parseLaunch(*Request)) {
           IO.response(*Request, nullptr);
@@ -107,7 +133,21 @@ public:
         Run = Launch->StopOnEntry && !HasBreakpoints ? RunKind::Entry
                                                      : RunKind::Continue;
         IO.response(*Request, nullptr);
+        HasMutated = false;
+        ReplayFailure.clear();
+        RequestedReplay = Launch->ReplayTarget;
+        TerminationRequested = false;
+        Terminated = false;
+        ForceReplayStop = false;
         int Result = compile();
+        if (RequestedReplay && !TerminationRequested && ReplayFailure.empty()) {
+          IO.event("output",
+                   llvm::json::Object{
+                       {"category", "stderr"},
+                       {"output", "Replay target was not reached; sources or "
+                                  "evaluation order may have changed.\n"}});
+          Result = 1;
+        }
         IO.event("exited", llvm::json::Object{{"exitCode", Result}});
         IO.event("terminated");
         Terminated = true;
@@ -132,11 +172,19 @@ public:
     ASTContext &Context = Compiler.getASTContext();
     AST = &Context;
     ResourceDirectory = Compiler.getHeaderSearchOpts().ResourceDir;
+    Catalog =
+        std::make_unique<ObservationCatalog>(Context, Launch->ObservationLimit);
+    Debugger.OnObservedEvaluation = observedEvaluation;
+    Debugger.ObservedEvaluationContext = this;
+    if (RequestedReplay)
+      Debugger.InspectEvaluationID = RequestedReplay->Evaluation;
     Debug = &Debugger;
     Instantiations = std::make_unique<TemplateInstantiationTracker>(
         Compiler, this, templateInstantiation);
+    Evaluations = std::make_unique<EvaluationTracker>(*Instantiations);
     installDebugInterpreter(Debugger);
     Debugger.WantsDisassembly = Launch && Launch->EmitOpcodes;
+    Debugger.CheckEveryInstruction = true;
     Debugger.Handler = stop;
     Debugger.HandlerContext = this;
     Debugger.OnPoint = point;
@@ -151,7 +199,8 @@ public:
     Debugger.EvaluationFilterContext = this;
     Debugger.EvaluationLocation = evaluationLocation;
     Debugger.EvaluationLocationContext = &Compiler;
-    Debugger.stepByOpcode(Launch && Launch->StepByOpcode);
+    Debugger.stepByOpcode(RequestedReplay.has_value() ||
+                          (Launch && Launch->StepByOpcode));
     Debugger.step(interp::DebugStepKind::Into, {}, 0);
   }
 
@@ -186,6 +235,40 @@ private:
     }
     Config.StepByOpcode = Granularity == "opcode";
     Config.EmitOpcodes = Args->getBoolean("opcodeEvents").value_or(false);
+    if (const auto *Inspection = Args->getObject("inspection")) {
+      if (Inspection->getInteger("version") != InspectionProtocolVersion) {
+        IO.response(Request, nullptr, false,
+                    "unsupported inspection protocol version");
+        return false;
+      }
+      Config.Inspection = true;
+      Config.RunID = Inspection->getString("runId").value_or("").str();
+      int64_t Limit = Inspection->getInteger("maxRecords").value_or(50000);
+      if (Limit < 1 || Limit > 1000000) {
+        IO.response(Request, nullptr, false,
+                    "maxRecords must be between 1 and 1000000");
+        return false;
+      }
+      Config.ObservationLimit = Limit;
+      if (const auto *Replay = Inspection->getObject("replay")) {
+        auto Evaluation = Replay->getInteger("evaluation");
+        auto Instruction = Replay->getInteger("instruction");
+        auto Location = Replay->getString("location");
+        auto Group = Replay->getString("group");
+        if (!Evaluation || *Evaluation <= 0 || *Evaluation > UINT32_MAX ||
+            !Instruction || *Instruction < -1 || !Location || !Group) {
+          IO.response(Request, nullptr, false, "invalid replay position");
+          return false;
+        }
+        Config.ReplayTarget =
+            ReplayPoint{static_cast<unsigned>(*Evaluation), *Instruction,
+                        Location->str(), Group->str()};
+      }
+    }
+    Config.RunID +=
+        ":" + std::to_string(
+                  std::chrono::steady_clock::now().time_since_epoch().count());
+
     if (const llvm::json::Array *Values = Args->getArray("args"))
       for (const llvm::json::Value &Value : *Values)
         if (auto Text = Value.getAsString())
@@ -201,25 +284,103 @@ private:
     const llvm::json::Object *Source =
         Args ? Args->getObject("source") : nullptr;
     llvm::StringRef Path = Source ? Source->getString("path").value_or("") : "";
-    std::set<unsigned> &Lines = Breakpoints[Path.str()];
+    llvm::SmallString<256> AbsolutePath(Path);
+    if (!Path.empty()) {
+      llvm::SmallString<256> Directory(Launch ? Launch->WorkingDirectory : ".");
+      llvm::sys::fs::make_absolute(Directory);
+      llvm::sys::path::make_absolute(Directory, AbsolutePath);
+      llvm::SmallString<256> RealPath;
+      if (!llvm::sys::fs::real_path(AbsolutePath, RealPath) &&
+          llvm::json::isUTF8(RealPath))
+        AbsolutePath = RealPath;
+    }
+    std::set<unsigned> &Lines = Breakpoints[AbsolutePath.str().str()];
     Lines.clear();
     llvm::json::Array Result;
     if (const llvm::json::Array *Requested =
             Args ? Args->getArray("breakpoints") : nullptr) {
       for (const llvm::json::Value &Value : *Requested) {
         const llvm::json::Object *Breakpoint = Value.getAsObject();
-        unsigned Line =
+        int64_t RequestedLine =
             Breakpoint ? Breakpoint->getInteger("line").value_or(0) : 0;
+        unsigned Line =
+            !Path.empty() && RequestedLine > 0 && RequestedLine <= UINT32_MAX
+                ? static_cast<unsigned>(RequestedLine)
+                : 0;
         if (Line)
           Lines.insert(Line);
-        Result.push_back(
-            llvm::json::Object{{"verified", Line != 0},
-                               {"line", Line},
-                               {"source", llvm::json::Object{{"path", Path}}}});
+        Result.push_back(llvm::json::Object{
+            {"verified", Line != 0},
+            {"line", Line},
+            {"source",
+             llvm::json::Object{{"path", AbsolutePath.str().str()}}}});
       }
     }
     IO.response(Request,
                 llvm::json::Object{{"breakpoints", std::move(Result)}});
+  }
+
+  void flushObservations() {
+    if (!Catalog || !Catalog->hasPending())
+      return;
+    auto Records = Catalog->takeBatch();
+    if (Launch && Launch->Inspection)
+      IO.event("clangConstexpr/observations",
+               llvm::json::Object{{"version", InspectionProtocolVersion},
+                                  {"runId", CurrentRunID},
+                                  {"records", std::move(Records)},
+                                  {"limits", Catalog->limits()},
+                                  {"truncation", Catalog->truncation()},
+                                  {"truncated", Catalog->truncated()}});
+  }
+
+  void markMutation() {
+    HasMutated = true;
+    if (Launch && Launch->Inspection)
+      IO.event("clangConstexpr/run",
+               llvm::json::Object{{"version", InspectionProtocolVersion},
+                                  {"runId", CurrentRunID},
+                                  {"phase", "modified"},
+                                  {"modified", true}});
+  }
+
+  // Launch-to-position is a forward search in a fresh compilation. No
+  // instruction history is needed for either this search or ordinary runs.
+  void checkpoint(const ReplayPoint &Point) {
+    if (!RequestedReplay || TerminationRequested || !ReplayFailure.empty() ||
+        RequestedReplay->Evaluation != Point.Evaluation ||
+        RequestedReplay->Instruction != Point.Instruction)
+      return;
+    if (!RequestedReplay->samePosition(Point)) {
+      ReplayFailure = "Re-execution diverged at the requested position.";
+      return;
+    }
+    RequestedReplay.reset();
+    ForceReplayStop = true;
+    LastPresentation = {};
+    Run = RunKind::Into;
+    if (Debug) {
+      Debug->stepByOpcode(true);
+      Debug->step(interp::DebugStepKind::Into, {}, 0, true);
+    }
+  }
+
+  static void observedEvaluation(void *Opaque,
+                                 const interp::DebugEvaluation &Event) {
+    auto &Self = *static_cast<Session *>(Opaque);
+    if (!Self.Catalog)
+      return;
+    // A nested root can start during dispatch. Publish the caller's opcode
+    // before the child's begin, and the child's last opcode before its end.
+    Self.flushOpcodes();
+    auto Context = Event.Phase == interp::DebugEvaluationPhase::Begin
+                       ? Self.Instantiations->activeContext(Event.Source)
+                       : std::nullopt;
+    ReplayPoint Point =
+        Self.Catalog->evaluation(Event, Context ? &*Context : nullptr);
+    if (Event.Phase == interp::DebugEvaluationPhase::Begin)
+      Self.checkpoint(std::move(Point));
+    Self.flushObservations();
   }
 
   static interp::DebugAction stop(void *Opaque, const interp::DebugStop &Stop) {
@@ -235,6 +396,8 @@ private:
     PendingOpcodeResults = {};
     IO.event("clangConstexpr/opcodes",
              llvm::json::Object{
+                 {"version", InspectionProtocolVersion},
+                 {"runId", CurrentRunID},
                  {"granularity",
                   Launch && Launch->StepByOpcode ? "opcode" : "expression"},
                  {"groupId", static_cast<int64_t>(CurrentOpcodeGroupID)},
@@ -296,7 +459,15 @@ private:
 
   static void point(void *Opaque, const interp::DebugPoint &Point) {
     Session &Self = *static_cast<Session *>(Opaque);
-    Self.CurrentFunction = Point.Function;
+    if (!Point.DebuggerCaused && Self.Catalog) {
+      auto Presented = Point;
+      Presented.Source = Self.presentationSource(Point.Source);
+      Self.checkpoint(Self.Catalog->point(Presented));
+      if (Point.Instruction % 256 == 0)
+        Self.flushObservations();
+    }
+    if (!Point.DebuggerCaused)
+      Self.CurrentFunction = Point.Function;
     Self.recordOpcode(Point);
     if (Point.DebuggerCaused)
       return;
@@ -306,8 +477,6 @@ private:
       std::optional<std::string> Foldable = Self.takeFoldedResult(Range);
       bool FoldWasEmitted = Self.wasFoldedResultEmitted(Range);
       Self.rememberLiveResult(Range, *Point.InputValue);
-      Self.refreshCachedCallResult(*Point.InputValue, Point.Function,
-                                   Point.CallRange);
       if (Foldable && *Foldable == *Point.InputValue) {
         if (!FoldWasEmitted)
           Self.emitInlineResult(Range, *Foldable, "folded", "folded");
@@ -336,10 +505,13 @@ private:
     }
   }
 
-  static void pointResult(void *Opaque, unsigned EvaluationID, uint64_t,
-                          uint64_t EvaluationInstruction,
+  static void pointResult(void *Opaque, unsigned EvaluationID,
+                          uint64_t Instruction, uint64_t EvaluationInstruction,
                           llvm::StringRef Value) {
     Session &Self = *static_cast<Session *>(Opaque);
+    if (Self.Catalog &&
+        !Self.DebuggerEvaluationDisplayIDs.count(EvaluationID))
+      Self.Catalog->result(EvaluationID, Instruction, Value);
     if (!(Self.Launch && Self.Launch->EmitOpcodes))
       return;
     unsigned DisplayEvaluation =
@@ -360,16 +532,17 @@ private:
             {*Self.ActiveEvaluation, std::move(Self.ActiveInstantiationStack),
              Self.ActiveDependentEvaluation,
              Self.ActiveEvaluationIsStaticAssert, Self.LastPresentation,
-             Self.LastPresentationDepth, Self.LastTopFrame,
+             Self.LastPresentationDepth, Self.LastVMDepth,
              std::move(Self.LiveExpressionValues),
              std::move(Self.FoldedResults),
              std::move(Self.EmittedFoldedResults)});
       Self.FoldedResults.clear();
       Self.EmittedFoldedResults.clear();
       Self.EvaluationDisplayIDs[Event.ID] = ++Self.NextDisplayEvaluationID;
-      interp::DebugEvaluation Contextual = Event;
+      EvaluationRoot Root = Self.Evaluations->begin(Event);
+      interp::DebugEvaluation Contextual = Root.Begin;
       std::optional<TemplateInstantiation> Instantiation =
-          Self.Instantiations->activeContext(Event.Source);
+          std::move(Root.InstantiationContext);
       if (Self.PendingInstantiation) {
         bool IsRoot =
             Instantiation &&
@@ -385,10 +558,6 @@ private:
           Self.flushPendingInstantiation();
       }
       if (Instantiation)
-        Contextual.RequiredAt = Instantiation->RequiredAt;
-      Self.Instantiations->beginEvaluation(Event.ID, Contextual.RequiredAt,
-                                           Contextual.Source.getRange());
-      if (Instantiation)
         Self.emitFoldedResult(Self.sourceExpression(Event.Source), true);
       Self.ActiveInstantiationStack.clear();
       if (Instantiation) {
@@ -397,7 +566,6 @@ private:
           Self.RootedInstantiationLocations.insert(
               Self.instantiationLocation(RequiredAt));
         }
-        Contextual.Kind = interp::DebugEvaluationKind::TemplateInstantiation;
         Self.ActiveInstantiationStack = Instantiation->Stack;
         if (Self.ActiveInstantiationStack.empty() ||
             Self.ActiveInstantiationStack.back().first !=
@@ -413,11 +581,21 @@ private:
       Self.CurrentFunction = nullptr;
       Self.LastPresentation = {};
       Self.LastPresentationDepth = 0;
-      Self.LastTopFrame = 0;
+      Self.LastVMDepth.reset();
     } else {
-      Self.Instantiations->endEvaluation(Event.ID);
+      Self.Evaluations->end(Event.ID);
       if (!(Self.ActiveEvaluation && Self.ActiveEvaluation->ID == Event.ID))
         return;
+      if ((Self.Run == RunKind::Over || Self.Run == RunKind::Out) &&
+          Self.ResumeEvaluationID == Event.ID &&
+          !Self.TerminationRequested && Self.ReplayFailure.empty()) {
+        // The next point may be in a suspended parent's VM, whose depth is
+        // unrelated to the state that just ended. Complete the semantic step
+        // at that boundary instead of comparing those depths.
+        Self.Run = RunKind::Into;
+        Self.ResumeEvaluationID = 0;
+        Self.Debug->step(interp::DebugStepKind::Into, {}, 0, true);
+      }
       Self.flushOpcodes();
       std::string RewrittenExpression =
           Self.rewrittenExpression(Self.ActiveEvaluation->Source);
@@ -467,7 +645,7 @@ private:
         Self.ActiveEvaluationIsStaticAssert = Parent.StaticAssert;
         Self.LastPresentation = Parent.LastPresentation;
         Self.LastPresentationDepth = Parent.LastPresentationDepth;
-        Self.LastTopFrame = Parent.LastTopFrame;
+        Self.LastVMDepth = Parent.LastVMDepth;
         Self.LiveExpressionValues = std::move(Parent.LiveExpressionValues);
         Self.FoldedResults = std::move(Parent.FoldedResults);
         Self.EmittedFoldedResults = std::move(Parent.EmittedFoldedResults);
@@ -516,14 +694,12 @@ private:
     return (HasDiagnostics || Self.isInsideStaticAssert(Source) ||
             (InConstantContext &&
              Mode == interp::DebugEvaluationMode::ConstantExpression)) &&
-           Mode != interp::DebugEvaluationMode::PotentialConstantExpression &&
-           Mode != interp::DebugEvaluationMode::ConstantExpressionUnevaluated;
+           EvaluationTracker::isExecutionMode(Mode);
   }
 
   unsigned visibleFrameCount(const interp::DebugStop &Stop) const {
     unsigned Count = Stop.getFrameCount();
-    if (Count && Stop.getFrameName(Count - 1) == "Bottom frame" &&
-        !ActiveDependentEvaluation)
+    if (Count && Stop.getFrameName(Count - 1) == "Bottom frame")
       --Count;
     return Count;
   }
@@ -601,6 +777,8 @@ private:
 
   void resume(const interp::DebugStop &Stop) {
     MemoryReferences.clear();
+    Handles.expire();
+    ResumeEvaluationID = ActiveEvaluation ? ActiveEvaluation->ID : 0;
     interp::DebugStepKind Step =
         Run == RunKind::Over  ? interp::DebugStepKind::Over
         : Run == RunKind::Out ? interp::DebugStepKind::Out
@@ -610,44 +788,40 @@ private:
   }
 
   std::pair<std::string, unsigned> location(SourceLocation Loc) const {
-    if (!AST || Loc.isInvalid())
+    if (!Catalog || Loc.isInvalid())
       return {};
-    PresumedLoc PLoc = AST->getSourceManager().getPresumedLoc(Loc);
-    if (PLoc.isInvalid())
+    auto Position = Catalog->location(SourceRange(Loc));
+    const auto *Source = Position.getObject("source");
+    if (!Source)
       return {};
-    return {PLoc.getFilename(), PLoc.getLine()};
+    return {Source->getString("path").value_or("").str(),
+            static_cast<unsigned>(Position.getInteger("line").value_or(0))};
   }
 
   std::tuple<std::string, unsigned, unsigned>
   instantiationLocation(SourceLocation Loc) const {
-    if (!AST || Loc.isInvalid())
+    if (!Catalog || Loc.isInvalid())
       return {};
-    PresumedLoc PLoc = AST->getSourceManager().getPresumedLoc(Loc);
-    if (PLoc.isInvalid())
+    auto Position = Catalog->location(SourceRange(Loc));
+    const auto *Source = Position.getObject("source");
+    if (!Source)
       return {};
-    return {PLoc.getFilename(), PLoc.getLine(), PLoc.getColumn()};
+    return {Source->getString("path").value_or("").str(),
+            static_cast<unsigned>(Position.getInteger("line").value_or(0)),
+            static_cast<unsigned>(Position.getInteger("column").value_or(0))};
   }
 
-  static void addOpcodeLocation(llvm::json::Object &Object, SourceRange Range,
-                                const ASTContext &Context) {
-    if (Range.isInvalid())
+  void addOpcodeLocation(llvm::json::Object &Object, SourceRange Range,
+                         const ASTContext &Context) {
+    if (!Catalog || &Context != AST)
       return;
-    const SourceManager &SM = Context.getSourceManager();
-    Range = SM.getExpansionRange(Range).getAsRange();
-    SourceLocation End = Lexer::getLocForEndOfToken(Range.getEnd(), 0, SM,
-                                                    Context.getLangOpts());
-    PresumedLoc BeginLoc = SM.getPresumedLoc(Range.getBegin());
-    PresumedLoc EndLoc = SM.getPresumedLoc(End);
-    if (!BeginLoc.isValid() || !EndLoc.isValid())
-      return;
-    Object["source"] = llvm::json::Object{{"path", BeginLoc.getFilename()}};
-    Object["line"] = static_cast<int64_t>(BeginLoc.getLine());
-    Object["column"] = static_cast<int64_t>(BeginLoc.getColumn());
-    Object["endLine"] = static_cast<int64_t>(EndLoc.getLine());
-    Object["endColumn"] = static_cast<int64_t>(EndLoc.getColumn());
+    for (auto &&[Key, Value] : Catalog->location(Range))
+      Object[Key] = std::move(Value);
   }
 
   bool isBreakpoint(SourceLocation Loc) const {
+    if (Breakpoints.empty())
+      return false;
     auto [Path, Line] = location(Loc);
     auto File = Breakpoints.find(Path);
     return File != Breakpoints.end() && File->second.count(Line);
@@ -666,7 +840,7 @@ private:
 
   bool isFunctionHeaderBreakpoint(interp::DebugSource Presented,
                                   bool EnteredFrame) const {
-    if (!EnteredFrame)
+    if (!EnteredFrame || Breakpoints.empty())
       return false;
     // The interpreter reports the active function directly.  Prefer it over
     // walking AST parents: presentationSource() may have coalesced the first
@@ -925,8 +1099,8 @@ private:
     auto [Path, Line] = location(Range.getBegin());
     if (Path.empty() || !Line)
       return;
-    PresumedLoc PLoc = AST->getSourceManager().getPresumedLoc(Range.getBegin());
-    unsigned Column = PLoc.isValid() ? PLoc.getColumn() : 1;
+    unsigned Column =
+        Catalog->location(Range).getInteger("column").value_or(1);
     if (Expression.empty())
       Expression = sourceText(Range);
     if (Expression.empty())
@@ -943,60 +1117,6 @@ private:
                  {"transient", Transient.value_or(isTransientEvaluation())}});
   }
 
-  void refreshCachedCallResult(llvm::StringRef InputValue,
-                               const FunctionDecl *Returning,
-                               SourceRange CallRange) {
-    if (!AST || !ActiveEvaluation)
-      return;
-
-    const Stmt *Root = ActiveEvaluation->Source.asStmt();
-    if (!Returning || !Root)
-      return;
-
-    llvm::SmallVector<ConstantExpr *, 2> Candidates;
-    auto FindCalls = [&](const Stmt *Node, auto &FindCalls) -> void {
-      if (!Node)
-        return;
-      if (const auto *CE = dyn_cast<ConstantExpr>(Node)) {
-        const Expr *SubExpr = CE->getSubExpr()->IgnoreParenImpCasts();
-        if (const auto *Call = dyn_cast<CallExpr>(SubExpr)) {
-          if (const FunctionDecl *Called = Call->getDirectCallee();
-              Called &&
-              Called->getCanonicalDecl() == Returning->getCanonicalDecl())
-            Candidates.push_back(const_cast<ConstantExpr *>(CE));
-        }
-      }
-      for (const Stmt *Child : Node->children())
-        FindCalls(Child, FindCalls);
-    };
-    FindCalls(Root, FindCalls);
-    if (Candidates.empty())
-      return;
-
-    ConstantExpr *CachedCall = nullptr;
-    for (ConstantExpr *Candidate : Candidates) {
-      if (CallRange.isValid() && Candidate->getSourceRange() == CallRange) {
-        CachedCall = Candidate;
-        break;
-      }
-    }
-    if (!CachedCall && Candidates.size() == 1)
-      CachedCall = Candidates.front();
-    if (!CachedCall || !CachedCall->hasAPValueResult() ||
-        !CachedCall->getType()->isIntegralOrEnumerationType())
-      return;
-
-    llvm::APSInt Value =
-        InputValue == "true"    ? llvm::APSInt(llvm::APInt(1, 1), true)
-        : InputValue == "false" ? llvm::APSInt(llvm::APInt(1, 0), true)
-                                : llvm::APSInt(InputValue);
-    Value.setIsUnsigned(
-        CachedCall->getType()->isUnsignedIntegerOrEnumerationType());
-    Value = Value.extOrTrunc(AST->getIntWidth(CachedCall->getType()));
-    CachedCall->SetResult(APValue(Value), *AST);
-    rememberLiveResult(CachedCall->getSourceRange(), InputValue);
-  }
-
   void sendThreads(const llvm::json::Object &Request, bool Active = true) {
     llvm::json::Array Threads;
     if (Active)
@@ -1006,44 +1126,68 @@ private:
   }
 
   interp::DebugAction handleStop(const interp::DebugStop &Stop) {
-    if (TerminationRequested)
+    if (TerminationRequested || !ReplayFailure.empty())
       return interp::DebugAction::AbortEvaluation;
+    if (RequestedReplay)
+      return interp::DebugAction::ContinueEvaluation;
+    bool Restored = ForceReplayStop;
+    ForceReplayStop = false;
+    if (Restored) {
+      Run = RunKind::Entry;
+      Debug->stepByOpcode(Launch && Launch->StepByOpcode);
+    }
     interp::DebugSource Presented = presentationSource(Stop.Source);
     bool EvaluationBreakpoint =
         Stop.Operation == interp::DebugPoint::NoOperation && ActiveEvaluation &&
         isBreakpoint(ActiveEvaluation->RequiredAt);
-    bool DirectBreakpoint =
-        EvaluationBreakpoint || isBreakpoint(Presented.getLoc());
-    if (!(Launch && Launch->StepByOpcode) && !DirectBreakpoint &&
+    // A return also changes the frame pointer, and sibling calls can reuse
+    // storage. Track depth on every instruction within this evaluation.
+    bool IsInstruction = Stop.Operation != interp::DebugPoint::NoOperation;
+    bool EnteredFrame = IsInstruction && Stop.Frame &&
+                        (!LastVMDepth || Stop.Depth > *LastVMDepth);
+    if (IsInstruction)
+      LastVMDepth = Stop.Depth;
+    bool HeaderBreakpoint = isFunctionHeaderBreakpoint(Presented, EnteredFrame);
+    bool DirectBreakpoint = EvaluationBreakpoint || HeaderBreakpoint ||
+                            isBreakpoint(Presented.getLoc());
+    bool SamePresentation = Presented && Presented == LastPresentation &&
+                            Stop.Depth == LastPresentationDepth;
+    bool Breakpoint = HeaderBreakpoint || (DirectBreakpoint && !SamePresentation);
+    if (!Restored && IsInstruction && !Breakpoint &&
+        !Debug->shouldStop(Stop.Source, Stop.Depth))
+      return interp::DebugAction::ContinueEvaluation;
+    // VM depths are relative to an InterpState. A semantic child evaluation
+    // can start at depth zero while its parent's function is still active.
+    // Keep the parent's step target until the child returns; breakpoints may
+    // still interrupt it. Do not resume() here, which would replace that target.
+    bool NestedRoot =
+        (Run == RunKind::Over || Run == RunKind::Out) && ResumeEvaluationID &&
+        ActiveEvaluation && ActiveEvaluation->ID != ResumeEvaluationID &&
+        llvm::any_of(SuspendedEvaluations, [&](const auto &Parent) {
+          return Parent.Evaluation.ID == ResumeEvaluationID;
+        });
+    if (!Restored && NestedRoot && !Breakpoint)
+      return interp::DebugAction::ContinueEvaluation;
+    if (!Restored && !(Launch && Launch->StepByOpcode) && !DirectBreakpoint &&
         Stop.Operation != interp::DebugPoint::NoOperation &&
         !Presented.asExpr()) {
       resume(Stop);
       return interp::DebugAction::ContinueEvaluation;
     }
-    if (!(Launch && Launch->StepByOpcode) && !DirectBreakpoint &&
+    if (!Restored && !(Launch && Launch->StepByOpcode) && !DirectBreakpoint &&
         isInternalStepOperation(Stop.Operation)) {
       resume(Stop);
       return interp::DebugAction::ContinueEvaluation;
     }
     bool StablePresentation = !isa_and_nonnull<VarDecl>(Presented.asDecl());
-    if (!(Launch && Launch->StepByOpcode) && !StablePresentation &&
+    if (!Restored && !(Launch && Launch->StepByOpcode) && !StablePresentation &&
         !DirectBreakpoint) {
       resume(Stop);
       return interp::DebugAction::ContinueEvaluation;
     }
-    uintptr_t TopFrame = reinterpret_cast<uintptr_t>(Stop.Frame);
-    bool EnteredFrame = Stop.Operation != interp::DebugPoint::NoOperation &&
-                        TopFrame && TopFrame != LastTopFrame;
-    if (Stop.Operation != interp::DebugPoint::NoOperation)
-      LastTopFrame = TopFrame;
-    bool SamePresentation = Presented && Presented == LastPresentation &&
-                            Stop.Depth == LastPresentationDepth;
     LastPresentation = Presented;
     LastPresentationDepth = Stop.Depth;
-    bool Breakpoint = (DirectBreakpoint ||
-                       isFunctionHeaderBreakpoint(Presented, EnteredFrame)) &&
-                      !SamePresentation;
-    if (Launch && Launch->SkipStandardLibrary && !Breakpoint &&
+    if (!Restored && Launch && Launch->SkipStandardLibrary && !Breakpoint &&
         Run != RunKind::Continue && isInSystemHeader(Presented)) {
       Run = RunKind::Over;
       resume(Stop);
@@ -1053,12 +1197,25 @@ private:
       resume(Stop);
       return interp::DebugAction::ContinueEvaluation;
     }
-    if (!(Launch && Launch->StepByOpcode) && Run != RunKind::Entry &&
-        !Breakpoint && SamePresentation) {
+    if (!Restored && !(Launch && Launch->StepByOpcode) &&
+        Run != RunKind::Entry && !Breakpoint && SamePresentation) {
       resume(Stop);
       return interp::DebugAction::ContinueEvaluation;
     }
     flushOpcodes();
+    flushObservations();
+    ++StopGeneration;
+    if (!Handles.begin(visibleFrameCount(Stop), ActiveEvaluation.has_value())) {
+      IO.event("output", llvm::json::Object{
+                             {"category", "stderr"},
+                             {"output", "DAP handle limit reached; start a fresh "
+                                        "session.\n"}});
+      return interp::DebugAction::AbortEvaluation;
+    }
+    llvm::scope_exit ExpireHandles([&] {
+      Handles.expire();
+      MemoryReferences.clear();
+    });
     llvm::json::Object Stopped{
         {"reason", Breakpoint ? "breakpoint"
                               : (Run == RunKind::Entry ? "entry" : "step")},
@@ -1070,6 +1227,11 @@ private:
       if (Root.getObject("source"))
         Stopped["clangConstexprEvaluationRoot"] = std::move(Root);
     }
+    Stopped["clangConstexprLocation"] = Catalog->location(Presented.getRange());
+    Stopped["clangConstexprStopId"] = std::to_string(StopGeneration);
+    Stopped["clangConstexprRunId"] = CurrentRunID;
+    if (Restored)
+      Stopped["description"] = "Restored by re-executing the translation unit";
     IO.event("stopped", std::move(Stopped));
     while (auto Request = IO.read()) {
       llvm::StringRef Command = Request->getString("command").value_or("");
@@ -1089,6 +1251,39 @@ private:
         setVariable(*Request, Stop);
       } else if (Command == "readMemory") {
         readMemory(*Request);
+      } else if (Command == "clangConstexpr/bytecode") {
+        const auto *Args = Request->getObject("arguments");
+        int64_t Frame = Args ? Args->getInteger("frameId").value_or(0) : 0;
+        auto Entry = Handles.lookup(Frame);
+        if (!Args || Args->getInteger("version") != 1 ||
+            Args->getString("stopId") != std::to_string(StopGeneration) ||
+            !Entry || Entry->Type != StopHandles::Kind::Frame) {
+          IO.response(*Request, nullptr, false,
+                      "invalid frame, version or stopId");
+          continue;
+        }
+        struct Listing {
+          ObservationCatalog &Catalog;
+          llvm::json::Array Rows;
+        } ListingState{*Catalog, {}};
+        bool Truncated = Stop.visitFrameBytecode(
+            Entry->Frame, &ListingState,
+            [](void *Opaque, uint64_t Offset, interp::DebugSource Source,
+               llvm::StringRef Text, llvm::StringRef Bytes) {
+              auto &State = *static_cast<Listing *>(Opaque);
+              State.Rows.emplace_back(llvm::json::Object{
+                  {"offset", static_cast<int64_t>(Offset)},
+                  {"location", State.Catalog.location(Source.getRange())},
+                  {"text", Text.str()},
+                  {"bytes", Bytes.str()}});
+            });
+        IO.response(
+            *Request,
+            llvm::json::Object{{"version", 1},
+                               {"stopId", std::to_string(StopGeneration)},
+                               {"function", Stop.getFrameName(Entry->Frame)},
+                               {"instructions", std::move(ListingState.Rows)},
+                               {"truncated", Truncated}});
       } else if (Command == "clangConstexpr/memory") {
         sendInterpreterMemory(*Request, Stop);
       } else if (Command == "clangConstexpr/setStackValue") {
@@ -1113,6 +1308,9 @@ private:
                                : presentationSource(Stop.Source);
         LastPresentationDepth = Stop.Depth;
         IO.response(*Request, llvm::json::Object{{"granularity", Value.str()}});
+      } else if (Command == "stepBack" || Command == "reverseContinue") {
+        IO.response(*Request, nullptr, false,
+                    "Reverse execution is unavailable in this adapter.");
       } else if (Command == "continue" || Command == "next" ||
                  Command == "stepIn" || Command == "stepOut") {
         IO.response(*Request, Command == "continue"
@@ -1129,6 +1327,8 @@ private:
         IO.response(*Request, nullptr);
         ExitAfterCompile = true;
         TerminationRequested = true;
+        Handles.expire();
+        MemoryReferences.clear();
         return interp::DebugAction::AbortEvaluation;
       } else {
         IO.response(*Request, nullptr, false,
@@ -1140,145 +1340,99 @@ private:
 
   void sendStackTrace(const llvm::json::Object &Request,
                       const interp::DebugStop &Stop) {
+    const auto *Args = Request.getObject("arguments");
+    int64_t Start = Args ? Args->getInteger("startFrame").value_or(0) : 0;
+    int64_t Levels = Args ? Args->getInteger("levels").value_or(0) : 0;
+    if (Start < 0 || Levels < 0) {
+      IO.response(Request, nullptr, false, "invalid stackTrace pagination");
+      return;
+    }
     llvm::json::Array Frames;
-    unsigned FrameCount = visibleFrameCount(Stop);
-    for (unsigned I = 0; I < FrameCount; ++I) {
-      SourceRange Range = I == 0 ? presentationSource(Stop.Source).getRange()
-                                 : Stop.getFrameRange(I);
-      auto [Path, Line] = location(Range.getBegin());
-      unsigned EndLine = location(Range.getEnd()).second;
-      std::string Name = llvm::sys::path::filename(Path).str();
-      std::string FrameName = Stop.getFrameName(I);
-      if (ActiveDependentEvaluation && FrameName == "Bottom frame")
-        FrameName = "template pattern";
-      Frames.push_back(llvm::json::Object{
-          {"id", static_cast<int64_t>(I + 1)},
-          {"name", std::move(FrameName)},
-          {"line", Line ? Line : 1},
-          {"column", 1},
-          {"endLine", EndLine ? EndLine : Line},
-          {"source",
-           llvm::json::Object{{"name", std::move(Name)}, {"path", Path}}}});
-    }
-    for (const auto &InstantiationFrame :
-         llvm::reverse(ActiveInstantiationStack)) {
-      const Decl *Declaration = InstantiationFrame.first;
-      interp::DebugSource Source(Declaration);
-      SourceRange Range(InstantiationFrame.second);
-      auto [Path, Line] = location(Range.getBegin());
-      unsigned EndLine = location(Range.getEnd()).second;
-      std::string Name = llvm::sys::path::filename(Path).str();
-      std::string FrameName = "template instantiation";
-      if (const auto *Named = dyn_cast_or_null<NamedDecl>(Declaration))
-        FrameName = Named->getQualifiedNameAsString();
-      Frames.push_back(llvm::json::Object{
-          {"id", static_cast<int64_t>(Frames.size() + 1)},
-          {"name", std::move(FrameName)},
-          {"line", Line ? Line : 1},
-          {"column", 1},
-          {"endLine", EndLine ? EndLine : Line},
-          {"source",
-           llvm::json::Object{{"name", std::move(Name)}, {"path", Path}}},
-          {"presentationHint",
-           InstantiationFrame == ActiveInstantiationStack.front() ? "normal"
-                                                                  : "subtle"}});
-    }
-    if (ActiveEvaluation && ActiveInstantiationStack.empty()) {
-      SourceRange Range = evaluationRange();
-      auto [Path, Line] = location(Range.getBegin());
-      unsigned EndLine = location(Range.getEnd()).second;
-      std::string Name = llvm::sys::path::filename(Path).str();
-      Frames.push_back(llvm::json::Object{
-          {"id", static_cast<int64_t>(Frames.size() + 1)},
-          {"name", evaluationFrameName()},
-          {"line", Line ? Line : 1},
-          {"column", 1},
-          {"endLine", EndLine ? EndLine : Line},
-          {"source",
-           llvm::json::Object{{"name", std::move(Name)}, {"path", Path}}}});
-    }
-    int64_t TotalFrames = static_cast<int64_t>(Frames.size());
-    IO.response(Request, llvm::json::Object{{"stackFrames", std::move(Frames)},
-                                            {"totalFrames", TotalFrames}});
+    auto AddFrame = [&](int64_t ID, std::string Name, SourceRange Range) {
+      llvm::json::Object Frame{{"id", ID}, {"name", std::move(Name)}};
+      auto Position = Catalog->location(Range);
+      Frame["line"] = Position.getInteger("line").value_or(0);
+      Frame["column"] = Position.getInteger("column").value_or(0);
+      for (auto Field : {"source", "endLine", "endColumn"})
+        if (auto *Value = Position.get(Field))
+          Frame[Field] = std::move(*Value);
+      Frames.emplace_back(std::move(Frame));
+    };
+    for (unsigned I = 0; I != Handles.frames().size(); ++I)
+      AddFrame(Handles.frames()[I], Stop.getFrameName(I),
+               I == 0 ? presentationSource(Stop.Source).getRange()
+                      : Stop.getFrameRange(I));
+    if (Handles.evaluationFrame())
+      AddFrame(Handles.evaluationFrame(), evaluationFrameName() + " (atomic)",
+               evaluationRange());
+    int64_t Total = Frames.size();
+    Start = std::min(Start, Total);
+    int64_t End = Levels == 0 ? Total : Start + std::min(Levels, Total - Start);
+    llvm::json::Array Page;
+    for (int64_t I = Start; I < std::min(End, Total); ++I)
+      Page.emplace_back(std::move(Frames[I]));
+    IO.response(Request, llvm::json::Object{{"stackFrames", std::move(Page)},
+                                            {"totalFrames", Total}});
   }
 
   void sendScopes(const llvm::json::Object &Request,
-                  const interp::DebugStop &Stop) {
-    const llvm::json::Object *Args = Request.getObject("arguments");
-    int64_t Frame = Args ? Args->getInteger("frameId").value_or(1) : 1;
-    unsigned FrameCount = visibleFrameCount(Stop);
-    int64_t EvaluationFrame =
-        ActiveInstantiationStack.empty()
-            ? FrameCount + 1
-            : FrameCount + ActiveInstantiationStack.size();
-    if (ActiveEvaluation && Frame == EvaluationFrame) {
-      IO.response(Request,
-                  llvm::json::Object{
-                      {"scopes", llvm::json::Array{llvm::json::Object{
-                                     {"name", "Evaluation"},
-                                     {"variablesReference", 3000 + Frame},
-                                     {"expensive", false}}}}});
+                  const interp::DebugStop &) {
+    const auto *Args = Request.getObject("arguments");
+    int64_t Frame = Args ? Args->getInteger("frameId").value_or(0) : 0;
+    auto Entry = Handles.lookup(Frame);
+    if (!Entry || (Entry->Type != StopHandles::Kind::Frame &&
+                   Entry->Type != StopHandles::Kind::EvaluationFrame)) {
+      IO.response(Request, nullptr, false, "invalid or expired frameId");
       return;
     }
-    if (Frame < 1 || static_cast<uint64_t>(Frame) > FrameCount) {
-      IO.response(Request, llvm::json::Object{{"scopes", llvm::json::Array{}}});
-      return;
+    llvm::json::Array Scopes;
+    auto AddScope = [&](llvm::StringRef Name, StopHandles::Kind Kind) {
+      Scopes.emplace_back(llvm::json::Object{
+          {"name", Name.str()},
+          {"variablesReference", Handles.scope(Entry->Frame, Kind)},
+          {"expensive", false}});
+    };
+    if (Entry->Type == StopHandles::Kind::EvaluationFrame)
+      AddScope("Evaluation", StopHandles::Kind::Evaluation);
+    else {
+      AddScope("Locals", StopHandles::Kind::Locals);
+      AddScope("Arguments", StopHandles::Kind::Arguments);
     }
-    IO.response(
-        Request,
-        llvm::json::Object{
-            {"scopes",
-             llvm::json::Array{
-                 llvm::json::Object{{"name", "Locals"},
-                                    {"presentationHint", "locals"},
-                                    {"variablesReference", 1000 + Frame},
-                                    {"expensive", false}},
-                 llvm::json::Object{{"name", "Arguments"},
-                                    {"presentationHint", "arguments"},
-                                    {"variablesReference", 2000 + Frame},
-                                    {"expensive", false}}}}});
+    IO.response(Request, llvm::json::Object{{"scopes", std::move(Scopes)}});
   }
 
   void sendVariables(const llvm::json::Object &Request,
                      const interp::DebugStop &Stop) {
-    const llvm::json::Object *Args = Request.getObject("arguments");
+    const auto *Args = Request.getObject("arguments");
     int64_t Reference =
-        Args ? Args->getInteger("variablesReference").value_or(1001) : 1001;
-    bool WantLocals = Reference >= 1001 && Reference < 2000;
-    bool WantArguments = Reference >= 2001 && Reference < 3000;
-    bool WantEvaluation = Reference >= 3001 && Reference < 4000;
-    int64_t EvaluationFrame =
-        ActiveInstantiationStack.empty()
-            ? visibleFrameCount(Stop) + 1
-            : visibleFrameCount(Stop) + ActiveInstantiationStack.size();
-    int64_t EvaluationReference = 3000 + EvaluationFrame;
-    if (WantEvaluation && ActiveEvaluation &&
-        Reference == EvaluationReference) {
+        Args ? Args->getInteger("variablesReference").value_or(0) : 0;
+    auto Entry = Handles.lookup(Reference);
+    if (!Entry || (Entry->Type != StopHandles::Kind::Locals &&
+                   Entry->Type != StopHandles::Kind::Arguments &&
+                   Entry->Type != StopHandles::Kind::Evaluation)) {
+      IO.response(Request, nullptr, false,
+                  "invalid or expired variablesReference");
+      return;
+    }
+    llvm::json::Array Variables;
+    if (Entry->Type == StopHandles::Kind::Evaluation) {
       auto [Path, Line] = location(evaluationRange().getBegin());
-      llvm::json::Array Variables;
-      Variables.push_back(llvm::json::Object{{"name", "kind"},
-                                             {"value", evaluationFrameName()},
-                                             {"variablesReference", 0}});
-      Variables.push_back(
+      Variables.emplace_back(
+          llvm::json::Object{{"name", "kind"},
+                             {"value", evaluationFrameName()},
+                             {"variablesReference", 0}});
+      Variables.emplace_back(
           llvm::json::Object{{"name", "required at"},
                              {"value", Path + ":" + std::to_string(Line)},
                              {"variablesReference", 0}});
-      IO.response(Request,
-                  llvm::json::Object{{"variables", std::move(Variables)}});
-      return;
+    } else {
+      VariableCollector Collector{*this,
+                                  Entry->Type == StopHandles::Kind::Locals
+                                      ? interp::DebugVariableKind::Local
+                                      : interp::DebugVariableKind::Argument,
+                                  *AST, Variables};
+      Stop.visitFrameVariables(Entry->Frame, &Collector, collectVariable);
     }
-    if (!WantLocals && !WantArguments) {
-      IO.response(Request, nullptr, false, "invalid variablesReference");
-      return;
-    }
-    unsigned Frame = WantLocals ? Reference - 1001 : Reference - 2001;
-    llvm::json::Array Variables;
-    VariableCollector Collector{*this,
-                                WantLocals
-                                    ? interp::DebugVariableKind::Local
-                                    : interp::DebugVariableKind::Argument,
-                                *AST, Variables};
-    Stop.visitFrameVariables(Frame, &Collector, collectVariable);
     IO.response(Request,
                 llvm::json::Object{{"variables", std::move(Variables)}});
   }
@@ -1291,21 +1445,28 @@ private:
     llvm::StringRef Name = Args ? Args->getString("name").value_or("") : "";
     llvm::StringRef Expression =
         Args ? Args->getString("value").value_or("") : "";
-    bool Locals = Reference >= 1001 && Reference < 2000;
-    bool Arguments = Reference >= 2001 && Reference < 3000;
+    auto Entry = Handles.lookup(Reference);
+    bool Locals = Entry && Entry->Type == StopHandles::Kind::Locals;
+    bool Arguments = Entry && Entry->Type == StopHandles::Kind::Arguments;
     if ((!Locals && !Arguments) || Name.empty() || Expression.empty()) {
       IO.response(Request, nullptr, false, "invalid variable assignment");
       return;
     }
-    unsigned Frame = Locals ? Reference - 1001 : Reference - 2001;
+    unsigned Frame = Entry->Frame;
     std::vector<interp::DebugVariable> Variables;
     Stop.visitFrameVariables(Frame, &Variables, collectVariableHandle);
-    auto It = llvm::find_if(Variables, [&](const auto &Variable) {
-      return Variable.getName() == Name &&
+    auto Matches = [&](const auto &Variable) {
+      return Variable.hasValue() && Variable.getName() == Name &&
              Variable.getKind() == (Locals
                                         ? interp::DebugVariableKind::Local
                                         : interp::DebugVariableKind::Argument);
-    });
+    };
+    if (llvm::count_if(Variables, Matches) > 1) {
+      IO.response(Request, nullptr, false,
+                  "variable name is ambiguous in the inspected scope");
+      return;
+    }
+    auto It = llvm::find_if(Variables, Matches);
     if (It == Variables.end()) {
       IO.response(Request, nullptr, false, "variable is unavailable");
       return;
@@ -1313,13 +1474,14 @@ private:
     APValue Value;
     std::string Printed;
     std::string Error;
-    if (!evaluateValue(Stop, Frame + 1, Expression, Value, Printed, Error) ||
+    if (!evaluateValue(Stop, Frame, Expression, Value, Printed, Error) ||
         !It->setValue(Value)) {
       IO.response(Request, nullptr, false,
                   Error.empty() ? "value cannot be assigned to this variable"
                                 : Error);
       return;
     }
+    markMutation();
     IO.response(Request, llvm::json::Object{{"value", std::move(Printed)},
                                             {"variablesReference", 0}});
   }
@@ -1336,16 +1498,25 @@ private:
       return;
     }
     llvm::SmallVector<uint8_t, 16> Bytes;
-    if (!It->second.readValueBytes(Bytes)) {
+    if (!It->second.readValueBytes(
+            Bytes, static_cast<size_t>(std::min<int64_t>(
+                       4096, Offset > 4096
+                                 ? 4096
+                                 : Offset + std::min<int64_t>(Count, 4096))))) {
       IO.response(Request, nullptr, false, "memory is unavailable");
       return;
     }
     size_t Begin = std::min<size_t>(Offset, Bytes.size());
     size_t End = std::min<size_t>(Begin + Count, Bytes.size());
+    uintptr_t Address = It->second.getMemoryAddress();
+    if (static_cast<uint64_t>(Offset) > UINTPTR_MAX - Address) {
+      IO.response(Request, nullptr, false, "memory offset overflows its address");
+      return;
+    }
     llvm::ArrayRef<uint8_t> Slice(Bytes.data() + Begin, End - Begin);
     llvm::json::Object Body{
         {"address",
-         "0x" + llvm::utohexstr(It->second.getMemoryAddress() + Begin)},
+         "0x" + llvm::utohexstr(Address + Offset)},
         {"data", llvm::encodeBase64(Slice)}};
     if (End - Begin < static_cast<size_t>(Count))
       Body["unreadableBytes"] = static_cast<int64_t>(Count - (End - Begin));
@@ -1354,6 +1525,23 @@ private:
 
   void sendInterpreterMemory(const llvm::json::Object &Request,
                              const interp::DebugStop &Stop) {
+    if (const auto *Args = Request.getObject("arguments")) {
+      if (Args->get("version")) {
+        if (Args->getInteger("version") != 1 ||
+            Args->getString("stopId") != std::to_string(StopGeneration)) {
+          IO.response(Request, nullptr, false,
+                      "unsupported memory version or stale stopId");
+          return;
+        }
+        IO.response(
+            Request,
+            memorySnapshot(*AST, Stop, *Catalog, CurrentRunID, StopGeneration,
+                           ActiveEvaluation ? ActiveEvaluation->ID : 0,
+                           Args->getBoolean("includeBytes").value_or(false), Handles.frames()));
+        return;
+      }
+    }
+
     llvm::json::Array Locals;
     struct LocalCollector {
       Session &Self;
@@ -1438,7 +1626,13 @@ private:
     int64_t Index = Args ? Args->getInteger("index").value_or(-1) : -1;
     llvm::StringRef Expression =
         Args ? Args->getString("value").value_or("") : "";
-    if (Index < 0 || Expression.empty()) {
+    if (Args && Args->get("stopId") &&
+        Args->getString("stopId") != std::to_string(StopGeneration)) {
+      IO.response(Request, nullptr, false,
+                  "stack edit belongs to an expired stop");
+      return;
+    }
+    if (Index < 0 || Index > UINT32_MAX || Expression.empty()) {
       IO.response(Request, nullptr, false,
                   "stack mutation requires an index and value");
       return;
@@ -1446,7 +1640,7 @@ private:
     APValue Result;
     std::string Printed;
     std::string Error;
-    if (!evaluateValue(Stop, 1, Expression, Result, Printed, Error)) {
+    if (!evaluateValue(Stop, 0, Expression, Result, Printed, Error)) {
       IO.response(Request, nullptr, false, Error);
       return;
     }
@@ -1470,6 +1664,7 @@ private:
                               : "stack value is no longer available");
       return;
     }
+    markMutation();
     IO.response(Request, llvm::json::Object{{"value", std::move(Printed)}});
   }
 
@@ -1478,10 +1673,13 @@ private:
     const llvm::json::Object *Args = Request.getObject("arguments");
     llvm::StringRef Expression =
         Args ? Args->getString("expression").value_or("") : "";
-    int64_t FrameID = Args ? Args->getInteger("frameId").value_or(1) : 1;
-    unsigned FrameCount = visibleFrameCount(Stop);
-    if (Expression.empty() || FrameID < 1 ||
-        static_cast<uint64_t>(FrameID) > FrameCount) {
+    int64_t DefaultFrame =
+        Handles.frames().empty() ? 0 : Handles.frames().front();
+    int64_t FrameID = Args ? Args->getInteger("frameId").value_or(DefaultFrame)
+                           : DefaultFrame;
+    auto Entry = Handles.lookup(FrameID);
+    if (Expression.empty() || !Entry ||
+        Entry->Type != StopHandles::Kind::Frame) {
       IO.response(Request, nullptr, false,
                   "evaluate requires an expression and an interpreter frame");
       return;
@@ -1496,20 +1694,25 @@ private:
         (Equal + 1 == Expression.size() || Expression[Equal + 1] != '=')) {
       AssignmentName = Expression.take_front(Equal).trim();
     }
-    bool Success = evaluateValue(Stop, static_cast<unsigned>(FrameID),
-                                 Expression, Result, Printed, Error);
+    bool Success =
+        evaluateValue(Stop, Entry->Frame, Expression, Result, Printed, Error);
     if (Success && !AssignmentName.empty() &&
         llvm::all_of(AssignmentName,
                      [](char C) { return llvm::isAlnum(C) || C == '_'; })) {
       std::vector<interp::DebugVariable> Variables;
-      Stop.visitFrameVariables(static_cast<unsigned>(FrameID - 1), &Variables,
-                               collectVariableHandle);
-      auto It = llvm::find_if(Variables, [&](const auto &Variable) {
-        return Variable.getName() == AssignmentName;
-      });
-      if (It == Variables.end() || !It->setValue(Result)) {
+      Stop.visitFrameVariables(Entry->Frame, &Variables, collectVariableHandle);
+      auto Matches = [&](const auto &Variable) {
+        return Variable.hasValue() && Variable.getName() == AssignmentName;
+      };
+      auto It = llvm::find_if(Variables, Matches);
+      if (llvm::count_if(Variables, Matches) > 1) {
+        Success = false;
+        Error = "assignment target is ambiguous in the inspected scope";
+      } else if (It == Variables.end() || !It->setValue(Result)) {
         Success = false;
         Error = "assignment target is unavailable or has an unsupported type";
+      } else {
+        markMutation();
       }
     }
     if (!Success) {
@@ -1520,11 +1723,11 @@ private:
                                             {"variablesReference", 0}});
   }
 
-  bool evaluateValue(const interp::DebugStop &Stop, unsigned FrameID,
+  bool evaluateValue(const interp::DebugStop &Stop, unsigned FrameIndex,
                      llvm::StringRef Expression, APValue &Result,
                      std::string &Printed, std::string &Error) {
     std::vector<interp::DebugVariable> Variables;
-    Stop.visitFrameVariables(FrameID - 1, &Variables, collectVariableHandle);
+    Stop.visitFrameVariables(FrameIndex, &Variables, collectVariableHandle);
     interp::DebugState EvaluationDebugger;
     installDebugInterpreter(EvaluationDebugger);
     EvaluationDebugger.WantsDisassembly = Launch && Launch->EmitOpcodes;
@@ -1540,6 +1743,8 @@ private:
         *AST, Variables, Expression, Launch->Arguments, ResourceDirectory,
         &EvaluationDebugger, Result, Printed, Error);
     flushOpcodes();
+    LastOpcodeGroup = {};
+    LastOpcodeFunction = nullptr;
     DebuggerEvaluationDisplayIDs.clear();
     ActiveDebuggerExpression.clear();
     return Success;
@@ -1548,13 +1753,15 @@ private:
   void completions(const llvm::json::Object &Request,
                    const interp::DebugStop &Stop) {
     const llvm::json::Object *Args = Request.getObject("arguments");
-    int64_t FrameID = Args ? Args->getInteger("frameId").value_or(1) : 1;
-    unsigned FrameCount = visibleFrameCount(Stop);
+    int64_t DefaultFrame =
+        Handles.frames().empty() ? 0 : Handles.frames().front();
+    int64_t FrameID = Args ? Args->getInteger("frameId").value_or(DefaultFrame)
+                           : DefaultFrame;
+    auto Entry = Handles.lookup(FrameID);
     llvm::json::Array Targets;
-    if (FrameID >= 1 && static_cast<uint64_t>(FrameID) <= FrameCount) {
+    if (Entry && Entry->Type == StopHandles::Kind::Frame) {
       std::vector<interp::DebugVariable> Variables;
-      Stop.visitFrameVariables(static_cast<unsigned>(FrameID - 1), &Variables,
-                               collectVariableHandle);
+      Stop.visitFrameVariables(Entry->Frame, &Variables, collectVariableHandle);
       llvm::StringSet<> Seen;
       for (const interp::DebugVariable &Variable : Variables)
         if (!Variable.getName().empty() &&
@@ -1582,7 +1789,8 @@ private:
     if (Value.empty())
       Value = "<" + Variable.getType().getAsString() + ">";
     std::string MemoryReference =
-        "0x" + llvm::utohexstr(Variable.getMemoryAddress());
+        "memory:" + std::to_string(Collector.Self.StopGeneration) + ":" +
+        llvm::utohexstr(Variable.getMemoryAddress());
     Collector.Self.MemoryReferences.emplace(MemoryReference, Variable);
     llvm::json::Object Result{{"name", Variable.getName().str()},
                               {"value", std::move(Value)},
@@ -1604,6 +1812,14 @@ private:
   static void templateInstantiation(void *Opaque,
                                     const TemplateInstantiation &Event) {
     Session &Self = *static_cast<Session *>(Opaque);
+    if (Self.Catalog && Event.Declaration) {
+      const auto *Named = dyn_cast<NamedDecl>(Event.Declaration);
+      Self.Catalog->instantiation(
+          Event.Declaration->getSourceRange(), SourceRange(Event.RequiredAt),
+          Named ? Named->getQualifiedNameAsString() : "template instantiation",
+          Event.RequiredByEvaluation);
+      Self.flushObservations();
+    }
     if (Self.TerminationRequested ||
         (Self.Launch && Self.Launch->SkipTemplateInstantiations))
       return;
@@ -1626,6 +1842,34 @@ private:
   }
 
 public:
+  void detach() {
+    flushOpcodes();
+    flushObservations();
+    Handles.expire();
+    MemoryReferences.clear();
+    ActiveEvaluation.reset();
+    ActiveInstantiationStack.clear();
+    ActiveDependentEvaluation = false;
+    ActiveEvaluationIsStaticAssert = false;
+    PendingInstantiation.reset();
+    SuspendedEvaluations.clear();
+    RootedInstantiationLocations.clear();
+    LiveExpressionValues.clear();
+    FoldedResults.clear();
+    EmittedFoldedResults.clear();
+    LastPresentation = {};
+    LastPresentationDepth = 0;
+    LastVMDepth.reset();
+    ResumeEvaluationID = 0;
+    LastOpcodeGroup = {};
+    LastOpcodeFunction = nullptr;
+    CurrentFunction = nullptr;
+    Evaluations.reset();
+    Instantiations.reset();
+    AST = nullptr;
+    Debug = nullptr;
+  }
+
   void finishTranslationUnit() {
     flushPendingInstantiation();
     // Folded results contain SourceLocations into this translation unit.  Emit
@@ -1647,7 +1891,7 @@ private:
     ActiveEvaluation = Evaluation;
     LastPresentation = {};
     LastPresentationDepth = 0;
-    LastTopFrame = 0;
+    LastVMDepth.reset();
     ActiveInstantiationStack = Event.Stack;
     if (ActiveInstantiationStack.empty() ||
         ActiveInstantiationStack.back().first != Event.Declaration)
@@ -1682,6 +1926,7 @@ private:
   bool ActiveDependentEvaluation = false;
   bool ActiveEvaluationIsStaticAssert = false;
   std::unique_ptr<TemplateInstantiationTracker> Instantiations;
+  std::unique_ptr<EvaluationTracker> Evaluations;
   std::optional<TemplateInstantiation> PendingInstantiation;
   struct SuspendedEvaluation {
     interp::DebugEvaluation Evaluation;
@@ -1691,7 +1936,7 @@ private:
     bool StaticAssert;
     interp::DebugSource LastPresentation;
     unsigned LastPresentationDepth;
-    uintptr_t LastTopFrame;
+    std::optional<unsigned> LastVMDepth;
     std::map<std::pair<unsigned, unsigned>, std::string> LiveExpressionValues;
     std::map<std::pair<unsigned, unsigned>, FoldedResult> FoldedResults;
     std::set<std::pair<unsigned, unsigned>> EmittedFoldedResults;
@@ -1702,7 +1947,8 @@ private:
   std::map<std::pair<unsigned, unsigned>, std::string> LiveExpressionValues;
   std::map<std::pair<unsigned, unsigned>, FoldedResult> FoldedResults;
   std::set<std::pair<unsigned, unsigned>> EmittedFoldedResults;
-  uintptr_t LastTopFrame = 0;
+  std::optional<unsigned> LastVMDepth;
+  unsigned ResumeEvaluationID = 0;
   interp::DebugSource LastOpcodeGroup;
   const FunctionDecl *LastOpcodeFunction = nullptr;
   const FunctionDecl *CurrentFunction = nullptr;
@@ -1717,6 +1963,15 @@ private:
   llvm::json::Array PendingOpcodes;
   llvm::json::Array PendingOpcodeResults;
   std::map<std::string, interp::DebugVariable> MemoryReferences;
+  std::unique_ptr<ObservationCatalog> Catalog;
+  StopHandles Handles;
+  std::optional<ReplayPoint> RequestedReplay;
+  bool ForceReplayStop = false;
+  bool HasMutated = false;
+  unsigned Attempt = 0;
+  uint64_t StopGeneration = 0;
+  std::string CurrentRunID;
+  std::string ReplayFailure;
 };
 
 class DebugConsumer final : public ASTConsumer {
@@ -1737,17 +1992,28 @@ private:
 class DebugAction final : public ASTFrontendAction {
 public:
   explicit DebugAction(Session &Session) : DebugSession(Session) {}
+  ~DebugAction() override { DebugSession.detach(); }
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
                                                  llvm::StringRef) override {
     DebugSession.attach(CI, Debugger);
-    Debugger.attach(CI.getASTContext().getInterpContext());
+    ByteCode = &CI.getASTContext().getInterpContext();
+    Debugger.attach(*ByteCode);
     return std::make_unique<DebugConsumer>(DebugSession,
                                            DebugSession.mutationListener());
+  }
+
+  void EndSourceFileAction() override {
+    if (ByteCode) {
+      Debugger.detach(*ByteCode);
+      ByteCode = nullptr;
+    }
+    DebugSession.detach();
   }
 
 private:
   Session &DebugSession;
   interp::DebugState Debugger;
+  interp::Context *ByteCode = nullptr;
 };
 
 class DebugActionFactory final : public FrontendActionFactory {
@@ -1762,6 +2028,26 @@ private:
 };
 
 int Session::compile() {
+  detach();
+  Catalog.reset();
+  CurrentRunID = Launch->RunID + ":" + std::to_string(++Attempt);
+  if (Launch->Inspection) {
+    llvm::json::Array Args;
+    for (const auto &Arg : Launch->Arguments)
+      Args.emplace_back(Arg);
+    IO.event("clangConstexpr/run",
+             llvm::json::Object{{"version", InspectionProtocolVersion},
+                                {"runId", CurrentRunID},
+                                {"phase", "begin"},
+                                {"translationUnit", Launch->Program},
+                                {"cwd", Launch->WorkingDirectory},
+                                {"arguments", std::move(Args)},
+                                {"reexecution", RequestedReplay.has_value()}});
+  }
+  ActiveEvaluation.reset();
+  LastPresentation = {};
+  CurrentFunction = nullptr;
+  MemoryReferences.clear();
   RootedInstantiationLocations.clear();
   SuspendedEvaluations.clear();
   LastOpcodeGroup = {};
@@ -1789,10 +2075,26 @@ int Session::compile() {
   Tool.setPrintErrorMessage(false);
   DebugActionFactory Factory(*this);
   int Result = Tool.run(&Factory);
-  AST = nullptr;
-  Debug = nullptr;
-  Instantiations.reset();
+  if (!ReplayFailure.empty() || (RequestedReplay && !TerminationRequested))
+    Result = 1;
+  flushObservations();
+  if (Launch->Inspection && Catalog)
+    IO.event("clangConstexpr/run",
+             llvm::json::Object{{"version", InspectionProtocolVersion},
+                                {"runId", CurrentRunID},
+                                {"phase", Result == 0 ? "completed" : "incomplete"},
+                                {"sources", Catalog->sources()},
+                                {"truncated", Catalog->truncated()},
+                                {"limits", Catalog->limits()},
+                                {"truncation", Catalog->truncation()},
+                                {"modified", HasMutated},
+                                {"historyTruncated", false}});
+  Catalog.reset();
+  detach();
   DiagnosticStream.flush();
+  if (!ReplayFailure.empty())
+    IO.event("output", llvm::json::Object{{"category", "stderr"},
+                                          {"output", ReplayFailure + "\n"}});
   if (!Diagnostics.empty()) {
     IO.event("output", llvm::json::Object{{"category", "stderr"},
                                           {"output", Diagnostics}});

@@ -1,6 +1,7 @@
 //===--- Trace.cpp - Constant-evaluation trace recorder ------------------===//
 
 #include "Trace.h"
+#include "ConstexprTooling/Evaluation.h"
 #include "ConstexprTooling/Instantiation.h"
 #include "ConstexprTooling/Interpreter.h"
 #include "clang/AST/ASTContext.h"
@@ -60,7 +61,7 @@ static void addRange(llvm::json::Object &Args, SourceRange Range,
   PresumedLoc End = SM.getPresumedLoc(Range.getEnd());
   if (!Begin.isValid() || !End.isValid())
     return;
-  Args["file"] = Begin.getFilename();
+  Args["file"] = std::string(Begin.getFilename());
   Args["line"] = static_cast<int64_t>(Begin.getLine());
   Args["column"] = static_cast<int64_t>(Begin.getColumn());
   Args["endLine"] = static_cast<int64_t>(End.getLine());
@@ -130,7 +131,12 @@ operationInfo(interp::DebugSource Source, uint32_t Operation,
     Info.Args["value"] = Value.str().str();
   } else if (const auto *E = dyn_cast_if_present<StringLiteral>(S)) {
     Info.Name = "push";
-    Info.Args["value"] = E->getBytes();
+    // Literal bytes need not be UTF-8. Emit an owned escaped spelling rather
+    // than feeding arbitrary bytes to JSON's UTF-8 string constructor.
+    std::string Spelling;
+    llvm::raw_string_ostream OS(Spelling);
+    E->outputString(OS);
+    Info.Args["value"] = std::move(Spelling);
   } else if (const auto *E = dyn_cast_if_present<DeclRefExpr>(S)) {
     const ValueDecl *D = E->getDecl();
     if (isa<FunctionDecl>(D))
@@ -293,7 +299,7 @@ void TraceWriter::emitComplete(llvm::StringRef Name, llvm::StringRef Category,
       {"tid", 1},
       {"args", std::move(Args)}};
   if (!Color.empty())
-    Event["cname"] = Color;
+    Event["cname"] = Color.str();
   emit(std::move(Event));
 }
 
@@ -424,7 +430,8 @@ struct TraceRecorder::Impl {
 
   Impl(TraceWriter &Output, CompilerInstance &Compiler)
       : Output(Output), Context(Compiler.getASTContext()),
-        Instantiations(Compiler, this, templateInstantiation) {}
+        Instantiations(Compiler, this, templateInstantiation),
+        Evaluations(Instantiations) {}
 
   static void trace(void *Opaque, const interp::DebugPoint &Point) {
     auto &Self = *static_cast<Impl *>(Opaque);
@@ -460,13 +467,14 @@ struct TraceRecorder::Impl {
                          const interp::DebugEvaluation &Evaluation) {
     auto &Self = *static_cast<Impl *>(Opaque);
     if (Evaluation.Phase == interp::DebugEvaluationPhase::Begin) {
-      interp::DebugEvaluation Contextual = Evaluation;
+      EvaluationRoot Root = Self.Evaluations.begin(Evaluation);
+      interp::DebugEvaluation Contextual = Root.Begin;
       std::optional<TemplateInstantiation> Instantiation =
-          Self.Instantiations.activeContext(Evaluation.Source);
+          std::move(Root.InstantiationContext);
       if (Instantiation) {
-        Contextual.RequiredAt = Instantiation->RequiredAt;
-        Contextual.Kind = interp::DebugEvaluationKind::TemplateInstantiation;
-        for (const auto &[Declaration, RequiredAt] : Instantiation->Stack) {
+        for (const auto &Frame : Instantiation->Stack) {
+          const Decl *Declaration = Frame.first;
+          SourceLocation RequiredAt = Frame.second;
           Self.ContextInstantiations.insert(
               {Declaration, RequiredAt.getRawEncoding()});
           llvm::erase_if(Self.PendingInstantiations,
@@ -476,8 +484,6 @@ struct TraceRecorder::Impl {
                          });
         }
       }
-      Self.Instantiations.beginEvaluation(Evaluation.ID, Contextual.RequiredAt,
-                                          Contextual.Source.getRange());
       if (Self.EvaluationStack.empty())
         // Template events are aggregated for the whole translation unit so
         // repeated callbacks under one instantiation site form one tree.
@@ -485,17 +491,12 @@ struct TraceRecorder::Impl {
       RecordedEvaluation &Current = Self.ActiveEvaluations[Evaluation.ID];
       Current.Begin = Contextual;
       Current.InstantiationContext = std::move(Instantiation);
-      Current.IsFold =
-          !Evaluation.HasDiagnostics &&
-          Evaluation.Mode !=
-              interp::DebugEvaluationMode::PotentialConstantExpression &&
-          Evaluation.Mode !=
-              interp::DebugEvaluationMode::ConstantExpressionUnevaluated;
+      Current.IsFold = Root.IsPreparatory;
       Self.EvaluationStack.push_back(Evaluation.ID);
       return;
     }
 
-    Self.Instantiations.endEvaluation(Evaluation.ID);
+    Self.Evaluations.end(Evaluation.ID);
     auto Current = Self.ActiveEvaluations.find(Evaluation.ID);
     if (Current == Self.ActiveEvaluations.end())
       return;
@@ -682,18 +683,11 @@ struct TraceRecorder::Impl {
 
   static bool matches(const RecordedEvaluation &Fold,
                       llvm::ArrayRef<RecordedPoint> Points, size_t Start) {
-    if (Fold.Points.empty() || Start + Fold.Points.size() > Points.size())
-      return false;
-    unsigned FoldDepth = Fold.Points.front().Point.Depth;
-    unsigned PointDepth = Points[Start].Point.Depth;
-    for (size_t I = 0; I != Fold.Points.size(); ++I) {
-      if (Fold.Points[I].Point.Source != Points[Start + I].Point.Source ||
-          Fold.Points[I].Point.Operation != Points[Start + I].Point.Operation ||
-          Fold.Points[I].Point.Depth - FoldDepth !=
-              Points[Start + I].Point.Depth - PointDepth)
-        return false;
-    }
-    return true;
+    return matchesRecordedPath(
+        llvm::ArrayRef(Fold.Points), Points, Start,
+        [](const RecordedPoint &P) -> const interp::DebugPoint & {
+          return P.Point;
+        });
   }
 
   static void attachResult(RecordedEvaluation &Evaluation) {
@@ -714,17 +708,7 @@ struct TraceRecorder::Impl {
         LHS.Begin.Source != RHS.Begin.Source ||
         LHS.Points.size() != RHS.Points.size())
       return false;
-    if (LHS.Points.empty())
-      return true;
-    unsigned LHSDepth = LHS.Points.front().Point.Depth;
-    unsigned RHSDepth = RHS.Points.front().Point.Depth;
-    for (size_t I = 0; I != LHS.Points.size(); ++I)
-      if (LHS.Points[I].Point.Source != RHS.Points[I].Point.Source ||
-          LHS.Points[I].Point.Operation != RHS.Points[I].Point.Operation ||
-          LHS.Points[I].Point.Depth - LHSDepth !=
-              RHS.Points[I].Point.Depth - RHSDepth)
-        return false;
-    return true;
+    return LHS.Points.empty() || matches(LHS, RHS.Points, 0);
   }
 
   void emitEvaluation(const RecordedEvaluation &Evaluation, bool IsFold,
@@ -733,6 +717,7 @@ struct TraceRecorder::Impl {
     llvm::json::Object Args;
     addSource(Args, Evaluation.Begin.Source, SM);
     Args["id"] = static_cast<int64_t>(Evaluation.Begin.ID);
+    Args["parent"] = static_cast<int64_t>(Evaluation.Begin.ParentID);
     Args["kind"] = name(Evaluation.Begin.Kind);
     Args["mode"] = name(Evaluation.Begin.Mode);
     Args["status"] = name(Evaluation.End.Status);
@@ -1477,6 +1462,7 @@ struct TraceRecorder::Impl {
   TraceWriter &Output;
   ASTContext &Context;
   TemplateInstantiationTracker Instantiations;
+  EvaluationTracker Evaluations;
   unsigned NextInstantiationID = 0;
   llvm::DenseMap<unsigned, RecordedEvaluation> ActiveEvaluations;
   llvm::SmallVector<unsigned, 4> EvaluationStack;

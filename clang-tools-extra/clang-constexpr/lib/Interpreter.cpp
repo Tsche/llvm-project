@@ -9,42 +9,16 @@
 #include "ConstexprTooling/Interpreter.h"
 #include "ConstexprTooling/Debug.h"
 #include "Disassembly.h"
-#include "Interp.h"
+#include "InterpControlFlow.h"
 #include "InterpFrame.h"
 #include "InterpState.h"
 #include "Opcode.h"
 #include "clang/AST/ASTContext.h"
-#include "llvm/Support/ErrorHandling.h"
 
 using namespace clang;
 using namespace clang::interp;
 
 namespace {
-
-PRESERVE_NONE static bool RetValue(InterpState &) {
-  llvm::report_fatal_error("Interpreter cannot return values");
-}
-
-static bool Jmp(InterpState &S, CodePtr OpPC, int32_t Offset) {
-  S.PC += Offset;
-  return S.noteStep(OpPC);
-}
-
-static bool Jt(InterpState &S, CodePtr OpPC, int32_t Offset) {
-  if (S.Stk.pop<bool>()) {
-    S.PC += Offset;
-    return S.noteStep(OpPC);
-  }
-  return true;
-}
-
-static bool Jf(InterpState &S, CodePtr OpPC, int32_t Offset) {
-  if (!S.Stk.pop<bool>()) {
-    S.PC += Offset;
-    return S.noteStep(OpPC);
-  }
-  return true;
-}
 
 // Instantiate Clang's ordinary generated dispatchers in their conventional
 // loop form. The production clangAST copy remains tail-call threaded.
@@ -65,16 +39,6 @@ const InterpFn InterpFunctions[] = {
 #undef GET_INTERPFN_LIST
 };
 
-static bool opReturns(Opcode Op) {
-  return Op == OP_RetVoid || Op == OP_RetValue || Op == OP_NoRet ||
-         Op == OP_RetSint8 || Op == OP_RetUint8 || Op == OP_RetSint16 ||
-         Op == OP_RetUint16 || Op == OP_RetSint32 || Op == OP_RetUint32 ||
-         Op == OP_RetSint64 || Op == OP_RetUint64 || Op == OP_RetIntAP ||
-         Op == OP_RetIntAPS || Op == OP_RetBool || Op == OP_RetFixedPoint ||
-         Op == OP_RetPtr || Op == OP_RetMemberPtr || Op == OP_RetFloat ||
-         Op == OP_EndSpeculation;
-}
-
 static bool interpretDebug(DebugState &Debug, InterpState &S) {
   while (true) {
     CodePtr OpPC = S.PC;
@@ -84,7 +48,7 @@ static bool interpretDebug(DebugState &Debug, InterpState &S) {
     std::string Bytes;
     std::string Text;
     if (Debug.WantsDisassembly && Function)
-      Text = constexpr_tools::disassembleInstruction(S, *Function, OpPC, Bytes);
+      Text = constexpr_tools::disassembleInstruction(*Function, OpPC, Bytes);
     else
       Text = debugOperationName(Op).str();
     if (!Debug.atStepPoint(S, CurrentSource, Op, std::move(Text),
@@ -99,7 +63,7 @@ static bool interpretDebug(DebugState &Debug, InterpState &S) {
     if (!InterpFunctions[Op](S))
       return false;
     Debug.completedStep(S, CurrentSource, Op, Instruction);
-    if (opReturns(Op))
+    if (OpReturns(Op))
       return true;
   }
 }

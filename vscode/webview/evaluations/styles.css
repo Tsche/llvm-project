@@ -1,0 +1,74 @@
+* { box-sizing: border-box; }
+:root { color-scheme: light dark; }
+body { margin: 0; color: var(--vscode-foreground); background: var(--vscode-editor-background); font: 12px/1.5 var(--vscode-font-family, sans-serif); }
+button, input { font: inherit; color: inherit; }
+button { padding: 3px 8px; border: 1px solid transparent; border-radius: 3px; background: transparent; cursor: pointer; }
+button:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground)); }
+button:disabled { opacity: .4; cursor: default; }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+button.primary { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+button.primary:hover { background: var(--vscode-button-hoverBackground); }
+.toolbar, .tools, .graph-tools, .selection-heading, .recordings, .actions, .graph-status { display: flex; align-items: center; }
+.toolbar { justify-content: space-between; padding: 7px 10px; gap: 8px; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
+.toolbar strong { font-weight: 500; }.tools { gap: 2px; } .tools button { min-width: 25px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr); }
+.canvas-panel { min-width: 0; display: flex; flex-direction: column; }
+.graph-tools { justify-content: space-between; gap: 6px; padding: 8px; border-bottom: 1px solid var(--vscode-panel-border); }
+input { min-width: 0; width: 100%; border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; padding: 4px 7px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); }
+input::placeholder { color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground)); }
+button[aria-pressed=true] { background: var(--vscode-list-activeSelectionBackground, var(--vscode-button-secondaryBackground)); color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground)); }
+.viewport { position: relative; height: 340px; flex: 1; min-height: 240px; overflow: hidden; touch-action: none; background: var(--vscode-editor-background); }
+#graph { display: block; width: 100%; height: 100%; cursor: grab; user-select: none; } #graph.dragging { cursor: grabbing; }
+#paths path { fill: none; stroke: var(--vscode-descriptionForeground); stroke-width: 1.15; opacity: .5; marker-end: url(#arrow); }
+#paths path.selected-path { stroke: var(--vscode-textLink-foreground); opacity: .8; }
+#arrow path { fill: var(--vscode-descriptionForeground); }
+.graph-node { cursor: pointer; }
+.graph-node .outline { fill: var(--vscode-editor-background); stroke: var(--vscode-widget-border, var(--vscode-panel-border)); stroke-width: 1; }
+.graph-node .accent { fill: var(--vscode-symbolIcon-variableForeground, var(--vscode-textLink-foreground)); }
+.graph-node.root .accent { fill: var(--vscode-symbolIcon-functionForeground, var(--vscode-textLink-foreground)); }
+.graph-node.context .accent { fill: var(--vscode-symbolIcon-classForeground, var(--vscode-textLink-foreground)); }
+.graph-node.context .outline { stroke-dasharray: 4 3; }
+.graph-node.reuse .outline { stroke-dasharray: 2 2; }
+.graph-node text { fill: var(--vscode-foreground); font: 11px var(--vscode-editor-font-family, monospace); }
+.graph-node .node-result { fill: var(--vscode-descriptionForeground); font: 10px var(--vscode-editor-font-family, monospace); }
+.graph-node .node-expand text { fill: var(--vscode-textLink-foreground); font: 11px var(--vscode-font-family, sans-serif); }
+.graph-node.selected .outline, .graph-node:focus-visible .outline { stroke: var(--vscode-focusBorder, var(--vscode-textLink-foreground)); stroke-width: 2; }
+.graph-node.ancestor .outline { stroke: var(--vscode-textLink-foreground); }
+.graph-node.matches .outline { stroke: var(--vscode-editor-findMatchHighlightBorder, var(--vscode-editorWarning-foreground)); stroke-width: 2; }
+.graph-node.dimmed { opacity: .35; }.graph-node:hover .outline { fill: var(--vscode-list-hoverBackground, var(--vscode-editor-background)); }
+.graph-node:focus-visible, .node-expand:focus-visible { outline: none; }.node-expand:focus-visible text { text-decoration: underline; }
+.zoom-tools { position: absolute; bottom: 10px; right: 10px; display: flex; background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background)); border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); border-radius: 4px; }
+.zoom-tools button { min-width: 28px; }.graph-status { justify-content: space-between; padding: 4px 10px; border-top: 1px solid var(--vscode-panel-border); color: var(--vscode-descriptionForeground); font-size: 10px; }
+.details { padding: 14px 16px; border-top: 1px solid var(--vscode-panel-border); min-width: 0; overflow-wrap: anywhere; }
+.selection-heading { justify-content: space-between; color: var(--vscode-descriptionForeground); font-size: 10px; margin-bottom: 8px; }
+h1, h2, p { margin: 0; } .details h1 { font: 12px/1.6 var(--vscode-editor-font-family, monospace); white-space: pre-wrap; }
+#result { margin: 10px 0 16px; font: 500 22px/1.4 var(--vscode-editor-font-family, monospace); color: var(--vscode-textLink-foreground); max-height: 170px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+#result.unavailable { font-size: 12px; color: var(--vscode-descriptionForeground); }
+.requirement { margin-bottom: 10px; } .requirement h2 { font-size: 10px; font-weight: 500; color: var(--vscode-descriptionForeground); margin-bottom: 3px; }
+.source-link { color: var(--vscode-textLink-foreground); padding: 2px 0; font-size: 11px; text-align: left; }
+.recordings { justify-content: space-between; gap: 6px; margin: 14px 0 10px; color: var(--vscode-descriptionForeground); font-size: 10px; }
+.actions { gap: 6px; flex-wrap: wrap; }.actions button { background: var(--vscode-button-secondaryBackground); }.actions .primary { background: var(--vscode-button-background); }
+.notice { font-size: 11px; color: var(--vscode-editorWarning-foreground); margin-top: 10px; }
+.notice:empty { display: none; }.selection-heading + .notice { margin: 0 0 8px; }
+.provenance { margin-top: 18px; font-size: 10px; color: var(--vscode-descriptionForeground); } summary { cursor: pointer; }.provenance p, .provenance strong { display: block; margin-top: 8px; }.provenance strong { font-weight: 500; color: var(--vscode-foreground); }
+.empty { padding: 30px 20px; color: var(--vscode-descriptionForeground); }.empty h1 { font-weight: 500; font-size: 16px; color: var(--vscode-foreground); }.empty p { margin: 10px 0 18px; }
+[hidden] { display: none !important; }
+@media (min-width: 760px) { main { grid-template-columns: minmax(0, 1fr) 280px; height: calc(100vh - 41px); min-height: 360px; }.viewport { height: auto; }.details { border-top: none; border-left: 1px solid var(--vscode-panel-border); overflow-y: auto; }.graph-status { padding-bottom: 6px; } }
+@media (max-width: 280px) { .toolbar { padding: 7px 5px; gap: 2px; }.toolbar button { padding: 3px 5px; }.details { padding: 12px; }.graph-tools { padding: 6px; gap: 2px; }.graph-tools .tools { gap: 0; }.graph-tools button { padding: 3px; min-width: 20px; } }
+.execution { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 9px; border-bottom: 1px solid var(--vscode-panel-border); font-size: 10px; color: var(--vscode-descriptionForeground); }
+.execution span { min-width: 0; overflow-wrap: anywhere; }.execution button { flex-shrink: 0; font-size: 10px; }
+.depth-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 10px 5px; color: var(--vscode-descriptionForeground); font-size: 9px; }
+.depth-legend i { display: inline-block; width: 8px; height: 8px; border: 2px solid; margin-left: 5px; }
+.graph-node .node-depth { font: 9px var(--vscode-editor-font-family, monospace); }
+.graph-node.depth-0 .outline { stroke: #70a9e9; }.graph-node.depth-0 .accent { fill: #70a9e9; }.depth-legend .d0 { border-color: #70a9e9; }
+.graph-node.depth-1 .outline { stroke: #68c6a1; }.graph-node.depth-1 .accent { fill: #68c6a1; }.depth-legend .d1 { border-color: #68c6a1; }
+.graph-node.depth-2 .outline { stroke: #cbab67; }.graph-node.depth-2 .accent { fill: #cbab67; }.depth-legend .d2 { border-color: #cbab67; }
+.graph-node.depth-3 .outline { stroke: #b79cdb; }.graph-node.depth-3 .accent { fill: #b79cdb; }.depth-legend .d3 { border-color: #b79cdb; }
+.graph-node.depth-4 .outline { stroke: #dc92ae; }.graph-node.depth-4 .accent { fill: #dc92ae; }
+.graph-node.depth-5 .outline { stroke: #68bac9; }.graph-node.depth-5 .accent { fill: #68bac9; }
+.graph-node.depth-6 .outline { stroke: #ce956c; }.graph-node.depth-6 .accent { fill: #ce956c; }
+.graph-node.depth-7 .outline { stroke: #9ab86d; }.graph-node.depth-7 .accent { fill: #9ab86d; }
+.graph-node.recalled { opacity: .6; }.graph-node.recalled .outline { stroke-dasharray: 7 4; }
+.graph-node.folded .outline { stroke-dasharray: 3 3; }.graph-node.folded .node-result { font-style: italic; }
+.graph-node.current .outline { stroke: var(--vscode-editorWarning-foreground, #e2bc70); stroke-width: 3; }
+.graph-node.current .node-depth { font-weight: bold; }

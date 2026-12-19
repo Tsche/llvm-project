@@ -14,7 +14,7 @@ def send(process, seq, command, arguments=None):
     process.stdin.flush()
 
 
-def receive(process):
+def read_message(process):
     length = None
     while True:
         line = process.stdout.readline()
@@ -27,6 +27,28 @@ def receive(process):
     if length is None:
         raise RuntimeError("missing Content-Length")
     return json.loads(process.stdout.read(length))
+
+observations = []
+
+
+def receive(process):
+    while True:
+        message = read_message(process)
+        if message.get("event") == "clangConstexpr/observations":
+            observations.extend(message["body"]["records"])
+            continue
+        if message.get("event") == "clangConstexpr/run":
+            continue
+        return message
+
+
+def has_provenance(name):
+    return any((record["kind"] == "templateInstantiation"
+                and record["name"].startswith(name))
+               or any(frame["name"].startswith(name)
+                      for frame in record.get("templateContext", []))
+               for record in observations)
+
 
 
 def receive_stopped(process, inline_results=None):
@@ -55,7 +77,7 @@ send(
     process,
     2,
     "launch",
-    {"program": source, "args": ["-std=c++20"], "stopOnEntry": True},
+    {"program": source, "args": ["-std=c++20"], "stopOnEntry": True, "inspection": {"version": 1, "runId": "dap_breakpoints.py"}},
 )
 assert receive(process)["command"] == "launch"
 assert receive(process)["event"] == "initialized"
@@ -110,7 +132,8 @@ sequence += 1
 assert receive(process)["command"] == "continue"
 frames = stopped_frame()
 assert len(frames) == 1
-assert frames[0]["name"].startswith("plain")
+assert frames[0]["name"].endswith("(atomic)")
+assert has_provenance("plain"), observations
 assert frames[0]["line"] == 8
 print("template-instantiation-breakpoint=8")
 
@@ -127,10 +150,9 @@ sequence += 1
 assert receive(process)["command"] == "continue"
 default_argument_results = []
 frames = stopped_frame(default_argument_results)
-assert len(frames) == 2, frames
-assert frames[0]["name"] == "template pattern" and frames[0]["line"] == 9
-assert frames[-1]["name"].startswith("defaulted")
-assert frames[-1]["line"] == 10
+assert len(frames) == 1 and frames[0]["name"].endswith("(atomic)"), frames
+assert frames[0]["line"] == 10, frames
+assert has_provenance("defaulted"), observations
 print("template-use-breakpoint=10")
 
 send(

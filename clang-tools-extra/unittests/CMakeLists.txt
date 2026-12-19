@@ -7,6 +7,7 @@ endfunction()
 
 add_subdirectory(clang-apply-replacements)
 add_subdirectory(clang-change-namespace)
+add_subdirectory(clang-constexpr)
 add_subdirectory(clang-doc)
 add_subdirectory(clang-include-fixer)
 add_subdirectory(clang-move)
