@@ -2,21 +2,21 @@ set(LLVM_LINK_COMPONENTS Support)
 
 add_clang_executable(clang-constexpr-debug
   ClangConstexprDebug.cpp
-  DAP.cpp
-  DAPTransport.cpp
-  Memory.cpp
-  Observation.cpp
-  ObservationStore.cpp
-  SourceLocation.cpp
-  StopHandles.cpp
-  Trace.cpp
-  TraceFrontend.cpp
+  dap/DAP.cpp
+  dap/DAPTransport.cpp
+  dap/Memory.cpp
+  dap/Observation.cpp
+  dap/ObservationStore.cpp
+  dap/SourceLocation.cpp
+  dap/StopHandles.cpp
+  trace/Trace.cpp
+  trace/TraceFrontend.cpp
   )
 
+target_link_libraries(clang-constexpr-debug PRIVATE clangConstexprTooling)
 clang_target_link_libraries(clang-constexpr-debug PRIVATE
   clangAST
   clangBasic
-  clangConstexprTooling
   clangFrontend
   clangTooling
   )

@@ -42,6 +42,7 @@
 
 #if LLDB_ENABLE_CURSES
 #include "lldb/Breakpoint/BreakpointLocation.h"
+#include "lldb/Breakpoint/BreakpointResolverFileLine.h"
 #include "lldb/Core/Module.h"
 #include "lldb/Core/PluginManager.h"
 #include "lldb/Symbol/Block.h"
@@ -5983,9 +5984,12 @@ public:
     }
 
     ValueObjectList local_values;
-    if (frame_block) {
-      // Only update the variables if they have changed
-      if (m_frame_block != frame_block) {
+    // Synthetic frames can supply variables without a lexical block. Their
+    // values belong to the particular frame snapshot, even at the same PC.
+    if (frame_block || (frame && frame->IsSynthetic())) {
+      if (m_frame_block != frame_block ||
+          (frame->IsSynthetic() && m_snapshot.lock().get() != frame)) {
+        m_snapshot = exe_ctx.GetFrameSP();
         m_frame_block = frame_block;
 
         VariableList *locals = frame->GetVariableList(
@@ -6010,6 +6014,7 @@ public:
       }
     } else {
       m_frame_block = nullptr;
+      m_snapshot.reset();
       // Update the values with an empty list if there is no frame
       SetValues(local_values);
     }
@@ -6020,6 +6025,7 @@ public:
 protected:
   Debugger &m_debugger;
   Block *m_frame_block = nullptr;
+  StackFrameWP m_snapshot;
 };
 
 class RegistersWindowDelegate : public ValueObjectListDelegate {
@@ -6863,6 +6869,7 @@ public:
         {KEY_PPAGE, "Page up"},
         {KEY_NPAGE, "Page down"},
         {'b', "Set breakpoint on selected source/disassembly line"},
+        {'i', "Toggle instructions supplied by a synthetic frame"},
         {'c', "Continue process"},
         {'D', "Detach with process suspended"},
         {'h', "Show help dialog"},
@@ -6899,7 +6906,8 @@ public:
     m_max_x = window.GetMaxX() - 1;
     m_max_y = window.GetMaxY() - 1;
 
-    const uint32_t num_visible_lines = NumVisibleLines();
+    uint32_t num_visible_lines = NumVisibleLines();
+    llvm::SmallVector<llvm::StringRef, 8> instructions;
     StackFrameSP frame_sp;
     bool set_selected_line_to_pc = false;
 
@@ -6927,6 +6935,17 @@ public:
       m_title.Clear();
       if (frame_sp) {
         m_sc = frame_sp->GetSymbolContext(eSymbolContextEverything);
+        if (m_show_instructions && m_sc.line_entry.IsValid() &&
+            m_max_y >= m_min_y + 4) {
+          auto listing = frame_sp->GetSyntheticDisassembly();
+          listing.split(instructions, '\n', -1, false);
+          if (!instructions.empty()) {
+            instructions.truncate(
+                std::min<size_t>(instructions.size(), num_visible_lines / 2));
+            m_max_y -= static_cast<int>(instructions.size());
+            num_visible_lines = NumVisibleLines();
+          }
+        }
         if (m_sc.module_sp) {
           m_title.Format("{0}", m_sc.module_sp->GetFileSpec().GetFilename());
           llvm::StringRef func_name = m_sc.GetFunctionName().GetStringRef();
@@ -6947,6 +6966,7 @@ public:
 
       if (process_alive) {
         if (m_sc.line_entry.IsValid()) {
+          const auto context_lines = std::min(10u, num_visible_lines / 2);
           m_pc_line = m_sc.line_entry.line;
           if (m_pc_line != UINT32_MAX)
             --m_pc_line; // Convert to zero based line number...
@@ -6960,10 +6980,10 @@ public:
             // not (source file missing)
             if (m_selected_line >= static_cast<size_t>(m_first_visible_line)) {
               if (m_selected_line >= m_first_visible_line + num_visible_lines)
-                m_first_visible_line = m_selected_line - 10;
+                m_first_visible_line = m_selected_line - context_lines;
             } else {
-              if (m_selected_line > 10)
-                m_first_visible_line = m_selected_line - 10;
+              if (m_selected_line > context_lines)
+                m_first_visible_line = m_selected_line - context_lines;
               else
                 m_first_visible_line = 0;
             }
@@ -6982,7 +7002,7 @@ public:
                   m_selected_line < num_visible_lines)
                 m_first_visible_line = 0;
               else
-                m_first_visible_line = m_selected_line - 10;
+                m_first_visible_line = m_selected_line - context_lines;
             }
           }
         } else {
@@ -7037,6 +7057,14 @@ public:
     Target *target = exe_ctx.GetTargetPtr();
     const size_t num_source_lines = GetNumSourceLines();
     if (num_source_lines > 0) {
+      // Keep source navigation and breakpoints independent of the read-only
+      // instruction preview. The first row is the pending instruction.
+      int y = m_max_y;
+      for (llvm::StringRef row : instructions) {
+        window.MoveCursor(1, y++);
+        window.PrintfTruncated(1, "%.*s", static_cast<int>(row.size()),
+                               row.data());
+      }
       // Display source
       BreakpointLines bp_lines;
       if (target) {
@@ -7048,14 +7076,8 @@ public:
           for (size_t bp_loc_idx = 0; bp_loc_idx < num_bps_locs; ++bp_loc_idx) {
             BreakpointLocationSP bp_loc_sp =
                 bp_sp->GetLocationAtIndex(bp_loc_idx);
-            LineEntry bp_loc_line_entry;
-            if (bp_loc_sp->GetAddress().CalculateSymbolContextLineEntry(
-                    bp_loc_line_entry)) {
-              if (m_file_sp->GetSupportFile()->GetSpecOnly() ==
-                  bp_loc_line_entry.GetFile()) {
-                bp_lines.insert(bp_loc_line_entry.line);
-              }
-            }
+            if (auto line = GetBreakpointLine(*bp_loc_sp))
+              bp_lines.insert(*line);
           }
         }
       }
@@ -7318,6 +7340,9 @@ public:
     const size_t num_lines = GetNumLines();
 
     switch (c) {
+    case 'i':
+      m_show_instructions = !m_show_instructions;
+      return eKeyHandled;
     case ',':
     case KEY_PPAGE:
       // Page up key
@@ -7505,6 +7530,24 @@ public:
     return eKeyNotHandled;
   }
 
+  std::optional<uint32_t>
+  GetBreakpointLine(BreakpointLocation &location) const {
+    const auto &file = m_file_sp->GetSupportFile()->GetSpecOnly();
+    LineEntry entry;
+    if (location.GetAddress().CalculateSymbolContextLineEntry(entry)) {
+      if (file == entry.GetFile())
+        return entry.line;
+    } else if (m_sc.line_entry.synthetic) {
+      // A process-provided logical site may have no object file line table.
+      auto resolver = location.GetBreakpoint().GetResolver();
+      if (auto *line = llvm::dyn_cast_or_null<BreakpointResolverFileLine>(
+              resolver.get()))
+        if (file == line->GetLocationSpec().GetFileSpec())
+          return line->GetLocationSpec().GetLine();
+    }
+    return std::nullopt;
+  }
+
   void ToggleBreakpointOnSelectedLine() {
     ExecutionContext exe_ctx =
         m_debugger.GetCommandInterpreter().GetExecutionContext();
@@ -7520,18 +7563,12 @@ public:
         for (size_t bp_loc_idx = 0; bp_loc_idx < num_bps_locs; ++bp_loc_idx) {
           BreakpointLocationSP bp_loc_sp =
               bp_sp->GetLocationAtIndex(bp_loc_idx);
-          LineEntry bp_loc_line_entry;
-          if (bp_loc_sp->GetAddress().CalculateSymbolContextLineEntry(
-                  bp_loc_line_entry)) {
-            if (m_file_sp->GetSupportFile()->GetSpecOnly() ==
-                    bp_loc_line_entry.GetFile() &&
-                m_selected_line + 1 == bp_loc_line_entry.line) {
-              bool removed =
-                  exe_ctx.GetTargetRef().RemoveBreakpointByID(bp_sp->GetID());
-              assert(removed);
-              UNUSED_IF_ASSERT_DISABLED(removed);
-              return; // Existing breakpoint removed.
-            }
+          if (GetBreakpointLine(*bp_loc_sp) == m_selected_line + 1) {
+            bool removed =
+                exe_ctx.GetTargetRef().RemoveBreakpointByID(bp_sp->GetID());
+            assert(removed);
+            UNUSED_IF_ASSERT_DISABLED(removed);
+            return;
           }
         }
       }
@@ -7592,6 +7629,7 @@ protected:
   Debugger &m_debugger;
   SymbolContext m_sc;
   SourceManager::FileSP m_file_sp;
+  bool m_show_instructions = true;
   SymbolContextScope *m_disassembly_scope = nullptr;
   lldb::DisassemblerSP m_disassembly_sp;
   StreamString m_title;

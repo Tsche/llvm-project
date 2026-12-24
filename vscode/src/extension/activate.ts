@@ -1,3 +1,4 @@
+import { runTool } from "./tools.js";
 import { SourceRevisions } from "../core/sourceRevisions.js";
 import { normalizedSourcePath } from "../platform/paths.js";
 import { object } from "../protocol/inspection.js";
@@ -74,6 +75,8 @@ function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand("clang-constexpr.showCoverage", () => runTool("coverage", logger)),
+    vscode.commands.registerCommand("clang-constexpr.launchLLDB", () => runTool("lldb", logger)),
     output,
     disassembly,
     memory,

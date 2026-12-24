@@ -1,7 +1,7 @@
 //===--- ClangConstexprDebug.cpp - constexpr debugger driver -------------===//
 
-#include "DAP.h"
-#include "Trace.h"
+#include "dap/DAP.h"
+#include "trace/Trace.h"
 #include "clang/Tooling/CommonOptionsParser.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Signals.h"

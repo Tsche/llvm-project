@@ -34,6 +34,18 @@ config.suffixes = [
 # Test-time dependencies located in directories called 'Inputs' are excluded
 # from test suites; there won't be any lit tests within them.
 config.excludes = ["Inputs"]
+if not getattr(config, "constexpr_tools", False):
+    config.excludes.append("clang-constexpr")
+elif "constexpr_lldb" in lit_config.params:
+    config.available_features.add("constexpr-lldb")
+    if lit_config.params.get("constexpr_process") == "1":
+        config.available_features.add("constexpr-process")
+    config.substitutions.append(
+        ("%constexpr_lldb", shlex.quote(lit_config.params["constexpr_lldb"]))
+    )
+    config.substitutions.append(
+        ("%constexpr_plugin", os.path.join(config.clang_tools_dir, "clang-constexpr-lldb.so"))
+    )
 
 # test_source_root: The root path where tests are located.
 config.test_source_root = os.path.dirname(__file__)

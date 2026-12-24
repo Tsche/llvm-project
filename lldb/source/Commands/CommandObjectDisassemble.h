@@ -22,6 +22,7 @@ public:
   class CommandOptions : public Options {
   public:
     CommandOptions();
+    bool HasOptions() const { return !m_seen_options.empty(); }
 
     ~CommandOptions() override;
 

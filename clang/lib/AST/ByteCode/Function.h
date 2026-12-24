@@ -180,6 +180,7 @@ public:
 
   /// Returns the source information at a given PC.
   SourceInfo getSource(CodePtr PC) const;
+  llvm::ArrayRef<SourceInfo> getSources() const { return SrcMap.sources(); }
 
   /// Checks if the function is valid to call.
   bool isValid() const { return IsValid; }

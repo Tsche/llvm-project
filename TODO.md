@@ -51,7 +51,8 @@ source. Do not call the implementation production-ready or upstream-ready.
 
 The initial compiler pass resolved rebasing conflicts, retained upstream's
 SourceMap lookup and reflection work, and introduced a shared evaluation root
-model in `ConstexprTooling/Evaluation.h` / `lib/Evaluation.cpp`. Root bookkeeping
+model in `clang/include/clang/ConstexprTooling/Evaluation.h` and
+`clang/lib/ConstexprTooling/Evaluation.cpp`. Root bookkeeping
 uses live InterpState identity, balanced metadata, visible parent IDs and
 unfiltered parent IDs. The tool owns conventional generated opcode dispatch;
 production opcode implementations remain shared. BCP speculation delegates

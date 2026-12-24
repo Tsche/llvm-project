@@ -1392,6 +1392,10 @@ protected:
   // be called by classes that derive from Thread in their destructor.
   virtual void DestroyThread();
 
+  /// Install a complete stack supplied by a process plugin at a stop.
+  /// The native unwinder will not extend this list.
+  void SetSyntheticStackFrames(llvm::ArrayRef<lldb::StackFrameSP> frames);
+
   ThreadPlanStack &GetPlans() const;
 
   void PushPlan(lldb::ThreadPlanSP plan_sp);

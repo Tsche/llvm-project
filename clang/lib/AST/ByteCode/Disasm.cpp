@@ -13,6 +13,7 @@
 #include "Boolean.h"
 #include "Char.h"
 #include "Context.h"
+#include "Disasm.h"
 #include "EvaluationResult.h"
 #include "FixedPoint.h"
 #include "Floating.h"
@@ -32,97 +33,6 @@
 
 using namespace clang;
 using namespace clang::interp;
-
-template <typename T> inline static std::string printArg(CodePtr &OpPC) {
-  if constexpr (std::is_pointer_v<T>) {
-    uintptr_t Ptr = OpPC.read<uintptr_t>();
-    std::string Result;
-    llvm::raw_string_ostream SS(Result);
-    SS << reinterpret_cast<void *>(Ptr);
-    return Result;
-  } else {
-    std::string Result;
-    llvm::raw_string_ostream SS(Result);
-    auto Arg = OpPC.read<T>();
-    // Make sure we print the integral value of chars.
-    if constexpr (std::is_integral_v<T>) {
-      if constexpr (sizeof(T) == 1) {
-        if constexpr (std::is_signed_v<T>)
-          SS << static_cast<int32_t>(Arg);
-        else
-          SS << static_cast<uint32_t>(Arg);
-      } else {
-        SS << Arg;
-      }
-    } else {
-      SS << Arg;
-    }
-
-    return Result;
-  }
-}
-
-template <> inline std::string printArg<Floating>(CodePtr &OpPC) {
-  auto Sem = Floating::deserializeSemantics(*OpPC);
-
-  unsigned BitWidth = llvm::APFloatBase::semanticsSizeInBits(
-      llvm::APFloatBase::EnumToSemantics(Sem));
-  auto Memory =
-      std::make_unique<uint64_t[]>(llvm::APInt::getNumWords(BitWidth));
-  Floating Result(Memory.get(), Sem);
-  Floating::deserialize(*OpPC, &Result);
-
-  OpPC += align(Result.bytesToSerialize());
-
-  std::string S;
-  llvm::raw_string_ostream SS(S);
-  SS << std::move(Result);
-  return S;
-}
-
-template <> inline std::string printArg<IntegralAP<false>>(CodePtr &OpPC) {
-  using T = IntegralAP<false>;
-  uint32_t BitWidth = T::deserializeSize(*OpPC);
-  auto Memory =
-      std::make_unique<uint64_t[]>(llvm::APInt::getNumWords(BitWidth));
-
-  T Result(Memory.get(), BitWidth);
-  T::deserialize(*OpPC, &Result);
-
-  OpPC += align(Result.bytesToSerialize());
-
-  std::string Str;
-  llvm::raw_string_ostream SS(Str);
-  SS << std::move(Result);
-  return Str;
-}
-
-template <> inline std::string printArg<IntegralAP<true>>(CodePtr &OpPC) {
-  using T = IntegralAP<true>;
-  uint32_t BitWidth = T::deserializeSize(*OpPC);
-  auto Memory =
-      std::make_unique<uint64_t[]>(llvm::APInt::getNumWords(BitWidth));
-
-  T Result(Memory.get(), BitWidth);
-  T::deserialize(*OpPC, &Result);
-
-  OpPC += align(Result.bytesToSerialize());
-
-  std::string Str;
-  llvm::raw_string_ostream SS(Str);
-  SS << std::move(Result);
-  return Str;
-}
-
-template <> inline std::string printArg<FixedPoint>(CodePtr &OpPC) {
-  auto F = FixedPoint::deserialize(*OpPC);
-  OpPC += align(F.bytesToSerialize());
-
-  std::string Result;
-  llvm::raw_string_ostream SS(Result);
-  SS << std::move(F);
-  return Result;
-}
 
 static bool isJumpOpcode(Opcode Op) {
   return Op == OP_Jmp || Op == OP_Jf || Op == OP_Jt;
@@ -169,10 +79,7 @@ LLVM_DUMP_METHOD void Function::dump(llvm::raw_ostream &OS,
     llvm::SmallVector<std::string> Args;
   };
 
-  auto PrintName = [](const char *Name) -> std::string {
-    return std::string(Name);
-  };
-
+  InstructionPrinter Printer([](const std::byte *, size_t) {});
   llvm::SmallVector<OpText> Code;
   size_t LongestAddr = 0;
   size_t LongestOp = 0;
@@ -184,11 +91,7 @@ LLVM_DUMP_METHOD void Function::dump(llvm::raw_ostream &OS,
     Text.Addr = Addr;
     Text.IsJump = isJumpOpcode(Op);
     Text.CurrentOp = (PC == OpPC);
-    switch (Op) {
-#define GET_DISASM
-#include "Opcodes.inc"
-#undef GET_DISASM
-    }
+    Printer.print(Op, PC, Text);
     Code.push_back(Text);
     LongestOp = std::max(Text.Op.size(), LongestOp);
     LongestAddr = std::max(getNumDisplayWidth(Addr), LongestAddr);

@@ -1,10 +1,11 @@
 //===--- ClangConstexprCov.cpp - constexpr source coverage ----------------===//
 
-#include "ConstexprTooling/Debug.h"
-#include "ConstexprTooling/Evaluation.h"
-#include "ConstexprTooling/Instantiation.h"
-#include "ConstexprTooling/Interpreter.h"
+#include "clang/ConstexprTooling/Debug.h"
+#include "clang/ConstexprTooling/Evaluation.h"
+#include "clang/ConstexprTooling/Frontend.h"
+#include "clang/ConstexprTooling/Instantiation.h"
 #include "Coverage.h"
+#include "LLVMReport.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Expr.h"
@@ -30,12 +31,12 @@ using namespace clang::tooling;
 namespace {
 llvm::cl::OptionCategory Category("clang-constexpr-cov options");
 llvm::cl::opt<std::string>
-    Format("format", llvm::cl::desc("Coverage format: lcov or gcov"),
+    Format("format", llvm::cl::desc("Coverage format: lcov, gcov, or llvm"),
            llvm::cl::init("lcov"), llvm::cl::cat(Category));
 llvm::cl::opt<std::string> Output("output", llvm::cl::desc("Output path"),
                                   llvm::cl::init("-"), llvm::cl::cat(Category));
 
-class CoverageRecorder {
+class CoverageRecorder final : public Observer {
   struct Evaluation {
     interp::DebugEvaluation Begin;
     llvm::SmallVector<interp::DebugPoint, 16> Points;
@@ -48,7 +49,6 @@ public:
       : Context(Compiler.getASTContext()), Report(Report),
         Instantiations(Compiler, this, templateInstantiation),
         Evaluations(Instantiations) {
-    installDebugInterpreter(Debugger);
     Debugger.FilterEvaluation = filterEvaluation;
     Debugger.EvaluationFilterContext = this;
     Debugger.OnPoint = trace;
@@ -57,8 +57,9 @@ public:
     Debugger.EvaluationContext = this;
   }
 
-  interp::DebugState &debugger() { return Debugger; }
-  ASTMutationListener *listener() { return Instantiations.listener(); }
+  ASTMutationListener *mutationListener() override {
+    return Instantiations.listener();
+  }
 
 private:
   static bool filterEvaluation(void *, interp::DebugEvaluationKind,
@@ -154,57 +155,12 @@ private:
 
   ASTContext &Context;
   CoverageReport &Report;
-  interp::DebugState Debugger;
   TemplateInstantiationTracker Instantiations;
   EvaluationTracker Evaluations;
   llvm::DenseMap<unsigned, Evaluation> ActiveEvaluations;
   llvm::SmallVector<Evaluation, 4> Folds;
 };
 
-class CoverageConsumer final : public ASTConsumer {
-public:
-  explicit CoverageConsumer(ASTMutationListener *Listener)
-      : Listener(Listener) {}
-  ASTMutationListener *GetASTMutationListener() override { return Listener; }
-
-private:
-  ASTMutationListener *Listener;
-};
-
-class CoverageAction final : public ASTFrontendAction {
-public:
-  explicit CoverageAction(CoverageReport &Report) : Report(Report) {}
-  std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI,
-                                                 llvm::StringRef) override {
-    Recorder = std::make_unique<CoverageRecorder>(CI, Report);
-    ByteCode = &CI.getASTContext().getInterpContext();
-    Recorder->debugger().attach(*ByteCode);
-    return std::make_unique<CoverageConsumer>(Recorder->listener());
-  }
-
-  void EndSourceFileAction() override {
-    if (ByteCode) {
-      Recorder->debugger().detach(*ByteCode);
-      ByteCode = nullptr;
-    }
-  }
-
-private:
-  CoverageReport &Report;
-  std::unique_ptr<CoverageRecorder> Recorder;
-  interp::Context *ByteCode = nullptr;
-};
-
-class CoverageActionFactory final : public FrontendActionFactory {
-public:
-  explicit CoverageActionFactory(CoverageReport &Report) : Report(Report) {}
-  std::unique_ptr<FrontendAction> create() override {
-    return std::make_unique<CoverageAction>(Report);
-  }
-
-private:
-  CoverageReport &Report;
-};
 } // namespace
 
 int main(int argc, const char **argv) {
@@ -213,6 +169,22 @@ int main(int argc, const char **argv) {
   if (!Options) {
     llvm::errs() << llvm::toString(Options.takeError()) << '\n';
     return 1;
+  }
+  if (Format == "llvm") {
+    if (Output == "-" || Output.empty()) {
+      llvm::errs() << "--format=llvm requires --output=<file prefix>\n";
+      return 1;
+    }
+    LLVMReport Report;
+    if (int Result = runObserved(
+            Options->getCompilations(), Options->getSourcePathList(),
+            [&](CompilerInstance &CI) { return Report.observe(CI); }))
+      return Result;
+    if (auto E = Report.write(Output.getValue())) {
+      llvm::errs() << llvm::toString(std::move(E)) << '\n';
+      return 1;
+    }
+    return 0;
   }
   if (Format != "lcov" && Format != "gcov") {
     llvm::errs() << "unsupported format: " << Format << '\n';
@@ -224,12 +196,11 @@ int main(int argc, const char **argv) {
   }
 
   CoverageReport Report;
-  ClangTool Tool(Options->getCompilations(), Options->getSourcePathList());
-  Tool.appendArgumentsAdjuster(
-      getInsertArgumentAdjuster("-fexperimental-new-constant-interpreter",
-                                ArgumentInsertPosition::BEGIN));
-  CoverageActionFactory Factory(Report);
-  int Result = Tool.run(&Factory);
+  int Result =
+      runObserved(Options->getCompilations(), Options->getSourcePathList(),
+                  [&](CompilerInstance &CI) {
+                    return std::make_unique<CoverageRecorder>(CI, Report);
+                  });
   if (Result)
     return Result;
   std::error_code EC;

@@ -534,6 +534,11 @@ option(CLANG_ENABLE_STATIC_ANALYZER
 
 option(CLANG_ENABLE_PROTO_FUZZER "Build Clang protobuf fuzzer." OFF)
 
+option(CLANG_ENABLE_CONSTEXPR_TOOLING
+  "Build the optional constexpr interpreter observation library" OFF)
+option(CLANG_ENABLE_CONSTEXPR_TOOLS
+  "Build the constexpr library and its clang-tools-extra frontends" OFF)
+
 option(CLANG_USE_EXPERIMENTAL_CONST_INTERP
   "Use the new experimental constant interpreter for compile-time evaluation." OFF)
 

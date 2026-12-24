@@ -12,11 +12,18 @@ with DAPClient(adapter) as client:
     client.event("terminated")
     records = client.evaluation_records()
     roots = {record["id"]: record for record in records if record["kind"] == "evaluation"}
-    # Require an actual nested semantic evaluation in this regression source.
-    nested = next(record for record in roots.values() if record["parent"] in roots
-                  and roots[record["parent"]].get("location")
-                  and roots[record["parent"]].get("replay"))
-    selected = roots[nested["parent"]]
+    # Clang can instantiate and cache the local before starting its caller.
+    # Preserve this distinction when selecting a replay target.
+    locals_ = [r for r in roots.values() if "int local" in r["name"]]
+    callers = [r for r in roots.values()
+               if "int first" in r["name"] or "int second" in r["name"]]
+    assert len(locals_) == len(callers) == 2, roots
+    for local, caller in zip(locals_, callers):
+        if local["parent"]:
+            assert local["parent"] == caller["id"], (local, caller)
+        else:
+            assert local["evaluation"] < caller["evaluation"], (local, caller)
+    selected = callers[0]
     descendants = {selected["id"]}
     while True:
         expanded = descendants | {record["id"] for record in roots.values()
@@ -25,8 +32,10 @@ with DAPClient(adapter) as client:
             break
         descendants = expanded
     descendants.remove(selected["id"])
-    assert descendants
-    descendant_evaluations = {roots[identity]["evaluation"] for identity in descendants}
+    # A step must never return to earlier preparatory work either.
+    forbidden = {r["evaluation"] for r in roots.values()
+                 if r["id"] in descendants or r["evaluation"] < selected["evaluation"]}
+    assert forbidden
     client.finish()
 
 for command in ("next", "stepOut"):
@@ -46,8 +55,8 @@ for command in ("next", "stepOut"):
             memory = client.request("clangConstexpr/memory",
                                     {"version": 1,
                                      "stopId": after["body"]["clangConstexprStopId"]})
-            assert memory["evaluation"] not in descendant_evaluations, (command, memory)
+            assert memory["evaluation"] not in forbidden, (command, memory)
             client.request("continue", {"threadId": 1})
             client.event("terminated")
         client.finish()
-print("root stepping: next/out do not stop in a semantic child's smaller VM depth")
+print("root stepping: next/out preserve evaluation order")

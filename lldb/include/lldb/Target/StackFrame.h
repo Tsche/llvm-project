@@ -363,6 +363,12 @@ public:
   ///    C string with the assembly instructions for this function.
   virtual const char *Disassemble();
 
+  /// Return pre-rendered instructions supplied by a synthetic frame without
+  /// attempting to read target memory or invoke a machine disassembler.
+  llvm::StringRef GetSyntheticDisassembly() const {
+    return IsSynthetic() ? m_disassembly.GetString() : llvm::StringRef();
+  }
+
   /// Print a description of this frame using the provided frame format.
   ///
   /// \param[out] strm

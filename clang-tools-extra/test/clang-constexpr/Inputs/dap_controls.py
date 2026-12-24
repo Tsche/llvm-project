@@ -159,9 +159,19 @@ assert debugger_opcodes
 assert all(opcode["debuggerCaused"] for opcode in debugger_opcodes)
 assert all(isinstance(opcode["evaluation"], int) for opcode in debugger_opcodes)
 debugger_steps = [opcode["step"] for opcode in debugger_opcodes]
-assert debugger_steps == list(
-    range(debugger_steps[0], debugger_steps[0] + len(debugger_steps))
-), json.dumps(debugger_opcodes, indent=2)
+# Step IDs index the unfiltered VM stream. Wrapper cleanup outside the
+# watch expression can leave gaps, but must never reorder or repeat an ID.
+assert debugger_steps == sorted(set(debugger_steps)), debugger_opcodes
+assert [op["opcode"] for op in debugger_opcodes if op["opcode"] != "Destroy"] == [
+    "ConstSint32", "ConstSint32", "AddSint32", "RetSint32"
+], debugger_opcodes
+# The VM aligns each field separately. The displayed bytes must omit both
+# opcode and operand padding, even when the host uses 8-byte alignment.
+constants = [op for op in debugger_opcodes if op["opcode"] == "ConstSint32"]
+for value, op in enumerate(constants, start=1):
+    raw = bytes.fromhex(op["bytes"])
+    assert raw[op["opcodeByteCount"]:] == value.to_bytes(4, sys.byteorder), op
+    assert op["text"] == f"ConstSint32 {value}", op
 assert len({opcode["evaluation"] for opcode in debugger_opcodes}) == 1
 assert all("source" not in opcode for opcode in debugger_opcodes)
 assert len(debugger_opcodes) < 100

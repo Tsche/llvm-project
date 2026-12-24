@@ -5,6 +5,31 @@ adapter. Its strict TypeScript sources compile to a CommonJS extension host and
 separate browser modules. It has no runtime npm dependencies; development
 commands below build only the extension.
 
+## Compiler tools
+
+Enable `CLANG_ENABLE_CONSTEXPR_TOOLS` and follow the
+[tool build instructions](../clang-tools-extra/clang-constexpr/README.md#build-and-test).
+Set an absolute adapter path for a local build. Two commands use the saved
+active file and `clang-constexpr.defaultArguments`.
+
+- **Show Constexpr Line Coverage** runs the adjacent `clang-constexpr-cov`
+  and `llvm-cov show`, opens the line report beside the editor and removes
+  the temporary mapping and profile. Only entered bytecode functions contribute.
+- **Launch Constexpr in LLDB** uses the backend selected by
+  `clang-constexpr.lldbBackend`. For standard commands set it to `process`
+  and point `clang-constexpr.lldbPath` at LLDB built with
+  `LLDB_ENABLE_CONSTEXPR=ON`. Use `gui` for live source, arguments and a bytecode preview (toggle with `i`) or
+  `step`, `next`, `bt` and `frame variable` at the prompt.
+  The default `command` backend loads the `clang-constexpr-lldb.so`
+  command plugin in an LLDB terminal. Use `constexpr view both` to show
+  source and VM bytecode at every stop. Step by expression with `constexpr step`
+  or by instruction with `constexpr stepi`. Use `constexpr history` to inspect
+  recent instructions, `constexpr break 12` to set a breakpoint and
+  `constexpr continue` to resume.
+  Configure `clang-constexpr.lldbPath` and `clang-constexpr.lldbPluginPath`
+  for a matching LLDB and plugin installation. VS Code breakpoints belong
+  to the regular DAP session and are independent of this terminal.
+
 ## Setup
 
 Use an already available `clang-constexpr-debug` executable matching the protocol
@@ -19,6 +44,7 @@ put the path directly in your workspace's `.vscode/settings.json`:
 ```json
 {
   "clang-constexpr.debugAdapterPath": "/absolute/path/to/build/bin/clang-constexpr-debug",
+  "clang-constexpr.lldbPath": "/absolute/path/to/build/bin/lldb",
   "clang-constexpr.defaultArguments": ["-std=c++20"],
   "clang-constexpr.defaultStopOnEntry": true,
   "clang-constexpr.defaultSkipStandardLibrary": true

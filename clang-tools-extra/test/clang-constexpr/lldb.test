@@ -1,0 +1,17 @@
+# REQUIRES: constexpr-lldb
+# RUN: %constexpr_lldb -b -x -o 'plugin load "%constexpr_plugin"' \
+# RUN:   -o 'constexpr launch --break 5 "%S/Inputs/breakpoint-steps.cpp" -- -std=c++20' \
+# RUN:   -o 'constexpr break 1' -o 'constexpr out' -o 'constexpr bt' \
+# RUN:   -o 'constexpr locals' -o 'constexpr print n' -o 'constexpr continue' \
+# RUN:   -o 'constexpr launch --break 5 "%S/Inputs/breakpoint-steps.cpp"' \
+# RUN:   -o 'constexpr break' -o 'constexpr step' -o 'constexpr step' -o 'constexpr quit' | FileCheck %s
+# CHECK: #0 outer at
+# CHECK: #0 inner at
+# CHECK: #0 inner at
+# CHECK-NEXT: #1 outer at
+# CHECK-NEXT: #2 constant expression evaluation (atomic)
+# CHECK: n = 1
+# CHECK: {{^1$}}
+# CHECK: constexpr session ended
+# CHECK: #0 outer at
+# CHECK: #0 inner at

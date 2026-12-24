@@ -1751,6 +1751,23 @@ std::optional<addr_t> Thread::GetPreviousFrameZeroPC() {
   return m_prev_framezero_pc;
 }
 
+void Thread::SetSyntheticStackFrames(llvm::ArrayRef<StackFrameSP> frames) {
+  // Publish the same complete list to the private state thread and clients.
+  // GetStackFrameList() can otherwise create a new unwinder list when moving
+  // from private stop handling to the public view.
+  auto list = std::make_shared<StackFrameList>(*this, nullptr, true);
+  {
+    llvm::sys::ScopedWriter guard(list->m_list_mutex);
+    for (const auto &frame : frames)
+      list->m_frames.push_back(frame);
+    list->SetAllFramesFetched();
+  }
+  std::lock_guard<std::recursive_mutex> guard(m_frame_mutex);
+  ClearStackFrames();
+  m_unwinder_frames_sp = list;
+  m_curr_frames_sp = std::move(list);
+}
+
 void Thread::ClearStackFrames() {
   std::lock_guard<std::recursive_mutex> guard(m_frame_mutex);
 

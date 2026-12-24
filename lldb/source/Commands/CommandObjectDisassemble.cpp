@@ -469,6 +469,14 @@ void CommandObjectDisassemble::DoExecute(Args &command,
                                          CommandReturnObject &result) {
   Target *target = GetTarget();
   assert(target && "target guaranteed by eCommandRequiresTarget");
+  if (auto *frame = m_exe_ctx.GetFramePtr(); frame && !m_options.HasOptions()) {
+    auto text = frame->GetSyntheticDisassembly();
+    if (!text.empty()) {
+      result.GetOutputStream().PutCString(text);
+      result.SetStatus(eReturnStatusSuccessFinishResult);
+      return;
+    }
+  }
   if (!m_options.arch.IsValid())
     m_options.arch = target->GetArchitecture();
 

@@ -301,7 +301,7 @@ class ConstexprDebugAdapterTrackerFactory {
           disconnectRequested = true;
         }
         if (message?.type === "request" &&
-            ["continue", "next", "stepIn", "stepOut", "stepBack", "reverseContinue", "restart"].includes(String(message.command))) {
+            ["continue", "next", "stepIn", "stepOut", "restart"].includes(String(message.command))) {
           const epoch = ++stopEpoch;
           pendingResumes.clear();
           if (pausedStop && integer(message.seq)) pendingResumes.set(message.seq, { epoch, stop: pausedStop });

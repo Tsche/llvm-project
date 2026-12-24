@@ -1,0 +1,35 @@
+# REQUIRES: constexpr-process
+# RUN: %constexpr_lldb -b -x \
+# RUN:   -o 'settings set -- target.run-args "-std=c++20"' \
+# RUN:   -o 'process connect -p constexpr "%S/Inputs/breakpoint-steps.cpp"' \
+# RUN:   -o 'disassemble' -o 'breakpoint set -f breakpoint-steps.cpp -l 5' \
+# RUN:   -o 'breakpoint list' -o 'continue' -o 'disassemble' \
+# RUN:   -o 'bt' -o 'frame variable' -o 'register read pc' \
+# RUN:   -o 'breakpoint disable 1' -o 'breakpoint set -f breakpoint-steps.cpp -l 1' \
+# RUN:   -o 'continue' -o 'bt' -o 'frame select 1' -o 'frame variable' \
+# RUN:   -o 'frame select 0' -o 'breakpoint delete -f' -o 'stepi' \
+# RUN:   -o 'nexti' -o 'disassemble' -o 'finish' -o 'continue' | FileCheck %s
+
+# CHECK: No pending bytecode in this frame.
+# CHECK-NOT: pending
+# CHECK: locations = 1, resolved = 1
+# CHECK: stop reason = breakpoint 1.
+# CHECK: frame #0: {{.*}}outer{{.*}}breakpoint-steps.cpp:5
+# CHECK: (lldb) disassemble
+# CHECK-NEXT: -> +{{[0-9]+}}
+# CHECK: Call{{.*}}inner(n)
+# CHECK: n = 1
+# CHECK: pc = 0x
+# CHECK: stop reason = breakpoint 2.
+# CHECK: frame #0: {{.*}}inner
+# CHECK: frame #1: {{.*}}outer
+# CHECK: frame #2: {{.*}}constant expression evaluation
+# CHECK: n = 1
+# CHECK: (lldb) stepi
+# CHECK: stop reason = {{.*}}constexpr
+# CHECK: (lldb) nexti
+# CHECK: stop reason = {{.*}}constexpr
+# CHECK: (lldb) disassemble
+# CHECK-NEXT: -> +{{[0-9]+}} AddSint32{{.*}} | n + 1
+# CHECK: (lldb) finish
+# CHECK: exited with status = 0

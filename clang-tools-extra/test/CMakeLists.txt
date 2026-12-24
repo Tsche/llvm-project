@@ -8,6 +8,7 @@ set(CLANG_TOOLS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(CLANG_TOOLS_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/..")
 
 llvm_canonicalize_cmake_booleans(
+  CLANG_ENABLE_CONSTEXPR_TOOLS
   CLANG_TIDY_ENABLE_STATIC_ANALYZER
   CLANG_TIDY_ENABLE_QUERY_BASED_CUSTOM_CHECKS
   CLANG_PLUGIN_SUPPORT
@@ -28,8 +29,6 @@ set(CLANG_TOOLS_TEST_DEPS
   # Individual tools we test.
   clang-apply-replacements
   clang-change-namespace
-  clang-constexpr-cov
-  clang-constexpr-debug
   clang-doc
   clang-include-fixer
   clang-move
@@ -76,6 +75,14 @@ if(TARGET CTTestTidyModule)
         Support
       )
     endif()
+endif()
+
+if(TARGET clang-constexpr-lldb)
+  list(APPEND CLANG_TOOLS_TEST_DEPS clang-constexpr-lldb)
+endif()
+
+if(CLANG_ENABLE_CONSTEXPR_TOOLS)
+  list(APPEND CLANG_TOOLS_TEST_DEPS clang-constexpr-cov clang-constexpr-debug llvm-cov)
 endif()
 
 add_lit_testsuite(check-clang-extra "Running clang-tools-extra/test"

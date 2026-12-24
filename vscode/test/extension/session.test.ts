@@ -21,7 +21,7 @@ function tracker() {
 }
 
 test('failed stepping requests restore their still-paused stop', () => {
-  for (const command of ['continue', 'next', 'stepIn', 'stepOut', 'stepBack', 'reverseContinue', 'restart']) {
+  for (const command of ['continue', 'next', 'stepIn', 'stepOut', 'restart']) {
     const view = tracker();
     view.send({ type: 'event', event: 'stopped', body: { clangConstexprStopId: '8' } });
     view.receive({ type: 'request', command, seq: 42 });
@@ -34,9 +34,9 @@ test('late step failures cannot resurrect continued or newer stops', () => {
   for (const event of ['continued', 'exited', 'terminated', 'stopped']) {
     const view = tracker();
     view.send({ type: 'event', event: 'stopped', body: { clangConstexprStopId: '8' } });
-    view.receive({ type: 'request', command: 'stepBack', seq: 42 });
+    view.receive({ type: 'request', command: 'next', seq: 42 });
     view.send({ type: 'event', event, body: event === 'stopped' ? { clangConstexprStopId: '9' } : {} });
-    view.send({ type: 'response', command: 'stepBack', request_seq: 42, success: false });
+    view.send({ type: 'response', command: 'next', request_seq: 42, success: false });
     assert.equal(view.stops.length, event === 'stopped' ? 2 : 1);
     assert.equal(view.stops.at(-1)?.clangConstexprStopId, event === 'stopped' ? '9' : '8');
   }
@@ -45,10 +45,10 @@ test('an older failed resume cannot replace a newer request or transport exit', 
   const view = tracker();
   view.send({ type: 'event', event: 'stopped', body: { clangConstexprStopId: '8' } });
   view.receive({ type: 'request', command: 'next', seq: 40 });
-  view.receive({ type: 'request', command: 'stepBack', seq: 42 });
+  view.receive({ type: 'request', command: 'next', seq: 42 });
   view.send({ type: 'response', command: 'next', request_seq: 40, success: false }); assert.equal(view.stops.length, 1);
   view.tracker.onExit?.(1, undefined);
-  view.send({ type: 'response', command: 'stepBack', request_seq: 42, success: false }); assert.equal(view.stops.length, 1);
+  view.send({ type: 'response', command: 'next', request_seq: 42, success: false }); assert.equal(view.stops.length, 1);
 });
 function provider(settings: Record<string, unknown> = {}) {
   const errors: string[] = [];

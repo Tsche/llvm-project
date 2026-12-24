@@ -1,30 +1,25 @@
 set(LLVM_LINK_COMPONENTS Support)
 
-add_extra_unittest(ClangConstexprToolingTests
+add_extra_unittest(ClangConstexprDAPTests
   DAPTransportTest.cpp
-  EvaluationPathTest.cpp
-  EvaluationTest.cpp
-  ExpressionTest.cpp
   ObservationStoreTest.cpp
   ObservationTest.cpp
-  ReplayTest.cpp
   SourceLocationTest.cpp
   StopHandlesTest.cpp
-  ../../clang-constexpr/debug/DAPTransport.cpp
-  ../../clang-constexpr/debug/Observation.cpp
-  ../../clang-constexpr/debug/ObservationStore.cpp
-  ../../clang-constexpr/debug/Replay.cpp
-  ../../clang-constexpr/debug/SourceLocation.cpp
-  ../../clang-constexpr/debug/StopHandles.cpp
+  ../../clang-constexpr/debug/dap/DAPTransport.cpp
+  ../../clang-constexpr/debug/dap/Observation.cpp
+  ../../clang-constexpr/debug/dap/ObservationStore.cpp
+  ../../clang-constexpr/debug/dap/SourceLocation.cpp
+  ../../clang-constexpr/debug/dap/StopHandles.cpp
   )
 
-target_include_directories(ClangConstexprToolingTests PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../../clang-constexpr/debug)
+target_include_directories(ClangConstexprDAPTests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../clang-constexpr/debug/dap)
 
-clang_target_link_libraries(ClangConstexprToolingTests PRIVATE
+target_link_libraries(ClangConstexprDAPTests PRIVATE clangConstexprTooling)
+clang_target_link_libraries(ClangConstexprDAPTests PRIVATE
   clangAST
   clangBasic
-  clangConstexprTooling
   clangFrontend
   clangTooling
   )

@@ -88,6 +88,9 @@ module Clang_Basic_TokenKinds {
 }
 
 module Clang_CodeGen { requires cplusplus umbrella "clang/CodeGen" module * { export * } }
+module Clang_ConstexprTooling {
+  requires cplusplus umbrella "clang/ConstexprTooling" module * { export * }
+}
 module Clang_Config { requires cplusplus umbrella "clang/Config" module * { export * } }
 
 // Files for diagnostic groups are spread all over the include/clang/ tree, but

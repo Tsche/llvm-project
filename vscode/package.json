@@ -49,6 +49,16 @@
         "category": "metadbg"
       },
       {
+        "command": "clang-constexpr.showCoverage",
+        "title": "Show Constexpr Line Coverage",
+        "category": "metadbg"
+      },
+      {
+        "command": "clang-constexpr.launchLLDB",
+        "title": "Launch Constexpr in LLDB",
+        "category": "metadbg"
+      },
+      {
         "command": "clang-constexpr.generateTrace",
         "title": "Generate Clang Traces",
         "category": "metadbg"
@@ -165,6 +175,24 @@
     "configuration": {
       "title": "metadbg",
       "properties": {
+        "clang-constexpr.lldbBackend": {
+          "type": "string",
+          "enum": ["command", "process"],
+          "default": "command",
+          "description": "Use the standalone command module or LLDB built with LLDB_ENABLE_CONSTEXPR for standard commands and the terminal GUI."
+        },
+        "clang-constexpr.lldbPath": {
+          "type": "string",
+          "default": "lldb",
+          "scope": "machine-overridable",
+          "description": "LLDB executable matching the native plugin."
+        },
+        "clang-constexpr.lldbPluginPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Path to clang-constexpr-lldb.so. Defaults to the debugger executable directory."
+        },
         "clang-constexpr.debugAdapterPath": {
           "type": "string",
           "default": "clang-constexpr-debug",

@@ -16,6 +16,7 @@
 #include "PrimType.h"
 #include "clang/AST/DeclBase.h"
 #include "clang/AST/Stmt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Endian.h"
@@ -114,6 +115,7 @@ public:
     Infos.push_back(Info);
   }
 
+  llvm::ArrayRef<SourceInfo> sources() const { return Infos; }
   bool empty() const { return Offsets.empty(); }
   SourceInfo back() const { return Infos.back(); }
 

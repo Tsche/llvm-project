@@ -1,0 +1,22 @@
+# REQUIRES: constexpr-lldb
+# RUN: %constexpr_lldb -b -x -o 'plugin load "%constexpr_plugin"' \
+# RUN:   -o 'constexpr launch --break 5 "%S/Inputs/breakpoint-steps.cpp"' \
+# RUN:   -o 'constexpr view both' -o 'constexpr break' -o 'constexpr stepi' \
+# RUN:   -o 'constexpr history' -o 'constexpr continue' -o 'constexpr history' \
+# RUN:   | FileCheck %s
+
+# CHECK: #0 outer at
+# CHECK: -> 5 |   return inner(n);
+# CHECK: Expression: inner(n)
+# CHECK: -> pending #[[N:[0-9]+]] eval [[E:[0-9]+]] outer
+# CHECK: Dispatched bytecode:
+# CHECK: #[[N]] eval [[E]] outer
+# CHECK: -> pending #[[NEXT:[0-9]+]] eval
+# CHECK: Dispatched bytecode:
+# CHECK: #[[N]] eval [[E]] outer
+# CHECK-NOT: #[[NEXT]] eval
+# CHECK: constexpr session ended
+# CHECK: Dispatched bytecode:
+# CHECK: outer {{.*}}Call
+# CHECK: inner {{.*}}AddSint32{{.*}} | n + 1
+# CHECK-NOT: pending

@@ -266,7 +266,7 @@ measurements justify it. Avoid a generic observer framework in the compiler.
 
 ## Coverage and llvm-cov
 
-The current output is not input to llvm-cov. `llvm-cov show/report` consume
+The legacy LCOV and gcov text formats cannot feed llvm-cov. `llvm-cov show/report` consume
 coverage mappings plus profile counts; `llvm-cov export` produces LCOV rather
 than importing it. `llvm-cov gcov` reads gcno/gcda data, not rendered `.gcov`
 text. See the [llvm-cov command reference](https://llvm.org/docs/CommandGuide/llvm-cov.html).
@@ -301,7 +301,7 @@ there are two plausible integrations:
 
 The first route offers compatibility with the current CLI, at the cost of
 object/profile packaging. The second makes the compile-time execution model
-explicit but needs llvm-cov changes. Neither is implemented in this pass.
+explicit but needs llvm-cov changes. The [LLVM line report](cov/LLVMReport.cpp) implements the first route for entered functions. See the [coverage limits](README.md#llvm-line-coverage).
 Do not use the private `.covmapping` testing container as a product format;
 the [format documentation](https://llvm.org/docs/CoverageMappingFormat.html)
 explicitly reserves it for LLVM tests.

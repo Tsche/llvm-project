@@ -45,6 +45,8 @@ public:
 
   void Dump(Stream *s) const override;
 
+  const SourceLocationSpec &GetLocationSpec() const { return m_location_spec; }
+
   /// Methods for support type inquiry through isa, cast, and dyn_cast:
   static inline bool classof(const BreakpointResolverFileLine *) {
     return true;

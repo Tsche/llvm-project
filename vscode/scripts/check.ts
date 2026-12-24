@@ -58,7 +58,9 @@ const pack = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['pack'
   { cwd: root, encoding: 'utf8', env: { ...process.env, npm_config_cache: path.join(root, 'node_modules/.cache/npm') } });
 if (pack.error) throw pack.error;
 assert.equal(pack.status, 0, pack.stderr);
-const packages: unknown = JSON.parse(pack.stdout);
+const output: unknown = JSON.parse(pack.stdout);
+// npm 12 keys the pack result by package name. Earlier releases use an array.
+const packages = Array.isArray(output) ? output : object(output) ? Object.values(output) : [];
 assert.ok(Array.isArray(packages) && object(packages[0]) && Array.isArray(packages[0].files));
 const packaged = new Set(packages[0].files.flatMap((item: unknown): string[] => object(item) && typeof item.path === 'string' ? [item.path] : []));
 for (const file of emitted.filter((file) => file.startsWith(path.join(root, 'dist/src/')) || file.startsWith(path.join(root, 'dist/browser/'))))
