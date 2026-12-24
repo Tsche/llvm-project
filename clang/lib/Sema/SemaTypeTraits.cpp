@@ -18,6 +18,7 @@
 #include "clang/AST/TemplateBase.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/BuiltinTraits.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/DiagnosticIDs.h"
 #include "clang/Basic/DiagnosticParse.h"
 #include "clang/Basic/DiagnosticSema.h"
@@ -1557,6 +1558,64 @@ static TypeTraitReturnType GetReturnType(TypeTrait Kind) {
   return TypeTraitReturnType::Bool;
 }
 
+ExprResult Sema::ActOnMetaEvaluateTrait(Scope *S, Expr *Callee, TypeTrait Kind,
+                                        SourceLocation Loc,
+                                        SourceLocation LParenLoc,
+                                        MultiExprArg Args,
+                                        SourceLocation RParenLoc) {
+  SmallVector<Expr *, 4> BuiltinArgs;
+  BuiltinArgs.push_back(IntegerLiteral::Create(
+      Context, llvm::APInt(Context.getIntWidth(Context.UnsignedIntTy), Kind),
+      Context.UnsignedIntTy, Loc));
+  BuiltinArgs.append(Args.begin(), Args.end());
+  return ActOnCallExpr(S, Callee, LParenLoc, BuiltinArgs, RParenLoc);
+}
+
+bool Sema::CheckMetaEvaluateTrait(CallExpr *Call) {
+  auto *Selector = cast<IntegerLiteral>(Call->getArg(0));
+  assert(Selector->getValue().ule(TT_Last) && "invalid type trait kind");
+  auto Kind = static_cast<TypeTrait>(Selector->getValue().getZExtValue());
+  bool HasPack = false;
+  for (unsigned I = 1; I != Call->getNumArgs(); ++I) {
+    Expr *Arg = Call->getArg(I);
+    HasPack |= isa<PackExpansionExpr>(Arg);
+    if (!Arg->isTypeDependent() && !Arg->getType()->isMetaInfoType()) {
+      Diag(Arg->getExprLoc(), diag::err_meta_trait_argument);
+      return true;
+    }
+    ExprResult Converted = DefaultLvalueConversion(Arg);
+    if (Converted.isInvalid())
+      return true;
+    Call->setArg(I, Converted.get());
+  }
+  if (!HasPack &&
+      !CheckTypeTraitArity(getTypeTraitArity(Kind), Call->getExprLoc(),
+                           Call->getNumArgs() - 1))
+    return true;
+
+  QualType ResultType;
+  switch (GetReturnType(Kind)) {
+  case TypeTraitReturnType::Bool:
+    ResultType = Context.getLogicalOperationType();
+    break;
+  case TypeTraitReturnType::SizeT:
+    ResultType = Context.getSizeType();
+    break;
+  case TypeTraitReturnType::StrongOrdering:
+    ResultType = CheckComparisonCategoryType(
+        ComparisonCategoryType::StrongOrdering, Call->getExprLoc(),
+        ComparisonCategoryUsage::Builtin);
+    if (ResultType.isNull())
+      return true;
+    break;
+  case TypeTraitReturnType::StringLiteral:
+    ResultType = Context.getPointerType(Context.Char8Ty.withConst());
+    break;
+  }
+  Call->setType(ResultType);
+  return false;
+}
+
 ExprResult Sema::BuildTypeTrait(TypeTrait Kind, SourceLocation KWLoc,
                                 ArrayRef<TypeSourceInfo *> Args,
                                 SourceLocation RParenLoc) {
@@ -2062,7 +2121,17 @@ using ExtractedTypeTraitInfo =
 // type traits in <type_traits>. Note that at this point we assume the
 // trait evaluated to false, so we need only to recognize the shape of the
 // outer-most symbol.
-static ExtractedTypeTraitInfo ExtractTypeTraitFromExpression(const Expr *E) {
+static ExtractedTypeTraitInfo
+ExtractTypeTraitFromExpression(const Expr *E, ASTContext &Context) {
+  while (true) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *CE = dyn_cast<ConstantExpr>(E))
+      E = CE->getSubExpr();
+    else if (const auto *Cleanup = dyn_cast<ExprWithCleanups>(E))
+      E = Cleanup->getSubExpr();
+    else
+      break;
+  }
   llvm::SmallVector<QualType, 1> Args;
   std::optional<TypeTrait> Trait;
 
@@ -2072,6 +2141,39 @@ static ExtractedTypeTraitInfo ExtractTypeTraitFromExpression(const Expr *E) {
     for (const auto *Arg : TraitExpr->getArgs())
       Args.push_back(Arg->getType());
     return {{Trait.value(), std::move(Args)}};
+  }
+  if (const auto *Call = dyn_cast<CallExpr>(E)) {
+    ArrayRef<const Expr *> Reflections(Call->getArgs(), Call->getNumArgs());
+    if (Call->getBuiltinCallee() == Builtin::BI__builtin_meta_evaluate_trait) {
+      Trait = static_cast<TypeTrait>(
+          cast<IntegerLiteral>(Call->getArg(0))->getValue().getZExtValue());
+      Reflections = Reflections.drop_front();
+    } else {
+      const FunctionDecl *FD = Call->getDirectCallee();
+      if (!FD || !FD->getIdentifier())
+        return std::nullopt;
+      const auto *NS = dyn_cast<NamespaceDecl>(FD->getDeclContext());
+      if (!NS || !NS->getIdentifier() || !NS->getIdentifier()->isStr("meta") ||
+          !NS->isInStdNamespace())
+        return std::nullopt;
+      Trait = StdNameToTypeTrait(FD->getName());
+      if (!Trait)
+        return std::nullopt;
+    }
+    for (const Expr *Arg : Reflections) {
+      Expr::EvalResult Result;
+      if (!Arg->EvaluateAsRValue(Result, Context, /*InConstantContext=*/true) ||
+          !Result.Val.isReflection() ||
+          Result.Val.getReflectionOperandKind() != ReflectionKind::Type)
+        return std::nullopt;
+      Args.push_back(static_cast<const TypeSourceInfo *>(
+                         Result.Val.getReflectionOpaqueOperand())
+                         ->getType());
+    }
+    unsigned Arity = getTypeTraitArity(*Trait);
+    if ((Arity && Args.size() != Arity) || (!Arity && Args.empty()))
+      return std::nullopt;
+    return {{*Trait, std::move(Args)}};
   }
   const auto *Ref = dyn_cast<DeclRefExpr>(E);
   if (!Ref)
@@ -2869,7 +2971,7 @@ void Sema::DiagnoseTypeTraitDetails(const Expr *E) {
   if (E->containsErrors())
     return;
 
-  ExtractedTypeTraitInfo TraitInfo = ExtractTypeTraitFromExpression(E);
+  ExtractedTypeTraitInfo TraitInfo = ExtractTypeTraitFromExpression(E, Context);
   if (!TraitInfo)
     return;
 

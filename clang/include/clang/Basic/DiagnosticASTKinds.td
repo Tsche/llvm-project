@@ -1133,3 +1133,9 @@ def warn_unaligned_access : Warning<
   "field %1 within %0 is less aligned than %2 and is usually due to %0 being "
   "packed, which can lead to unaligned accesses">, InGroup<UnalignedAccess>, DefaultIgnore;
 }
+
+let Component = "AST" in {
+def note_meta_trait_not_type : Note<"reflection does not represent a type">;
+def note_meta_trait_requires_sema : Note<
+  "reflection trait evaluation requires a semantic constant evaluation context">;
+}

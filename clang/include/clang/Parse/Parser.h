@@ -5276,6 +5276,7 @@ private:
   /// \returns on success, an expression holding the constructed CXXReflectExpr;
   ///          on failure, an ExprError.
   ExprResult ParseCXXReflectExpression();
+  ExprResult ParseMetaEvaluateTrait();
 
   //
   //

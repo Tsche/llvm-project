@@ -8988,6 +8988,13 @@ public:
 
   bool CheckTypeTraitArity(unsigned Arity, SourceLocation Loc, size_t N);
 
+  /// Build a call that evaluates a type trait on reflected types.
+  ExprResult ActOnMetaEvaluateTrait(Scope *S, Expr *Callee, TypeTrait Kind,
+                                    SourceLocation Loc,
+                                    SourceLocation LParenLoc, MultiExprArg Args,
+                                    SourceLocation RParenLoc);
+  bool CheckMetaEvaluateTrait(CallExpr *Call);
+
   /// Parsed one of the type trait support pseudo-functions.
   ExprResult ActOnTypeTrait(TypeTrait Kind, SourceLocation KWLoc,
                             ArrayRef<ParsedType> Args,

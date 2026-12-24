@@ -19,6 +19,13 @@
 namespace clang {
 namespace sema {
 
+Expr *EvalProxy::evaluateTypeTrait(TypeTrait Kind, SourceLocation Loc,
+                                   llvm::ArrayRef<TypeSourceInfo *> Types,
+                                   SourceLocation RParenLoc) {
+  ExprResult Result = SemaRef.BuildTypeTrait(Kind, Loc, Types, RParenLoc);
+  return Result.isInvalid() ? nullptr : Result.get();
+}
+
 void EvalProxy::instantiateFunctionDefinition(
     SourceLocation PointOfInstantiation, FunctionDecl *Function) {
   // If the function is a specialization of a member function template which has

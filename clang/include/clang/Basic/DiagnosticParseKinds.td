@@ -11,6 +11,9 @@
 //===----------------------------------------------------------------------===//
 
 let Component = "Parse" in {
+def err_meta_trait_disabled : Error<"__builtin_meta_evaluate_trait requires -freflection">;
+def err_meta_expected_type_trait : Error<"expected a type trait keyword">;
+
 let CategoryName = "Parse Issue" in {
 // C23 compatibility with C17 and earlier.
 defm c_label_at_end_of_compound_statement : C23Compat<

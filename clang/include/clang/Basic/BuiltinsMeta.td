@@ -14,4 +14,8 @@ class CXXMetaBuiltin<string name, string prototype, list<Attribute> Attrs = []>
   let Attributes = !listconcat([Consteval], Attrs);
 }
 
+// Sema encodes the trait keyword as the first (integer) argument.
+def MetaEvaluateTrait : CXXMetaBuiltin<"evaluate_trait", "bool(...)",
+                                      [CustomTypeChecking]>;
+
 def MetaIsType : CXXMetaBuiltin<"is_type", "bool(std::meta::info)", [NoThrow]>;

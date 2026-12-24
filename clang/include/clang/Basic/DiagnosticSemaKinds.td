@@ -11,6 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 let Component = "Sema" in {
+def err_meta_trait_argument : Error<"expected a reflection of a type">;
+
 let CategoryName = "Semantic Issue" in {
 // C23 compatibility with C17.
 defm restrict_on_array_of_pointers : C23Compat<"'restrict' qualifier on an array of pointers is">;

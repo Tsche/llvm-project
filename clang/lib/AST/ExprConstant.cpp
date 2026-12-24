@@ -1736,6 +1736,11 @@ void SubobjectDesignator::adjustIndex(EvalInfo &Info, const Expr *E, APSInt N,
 }
 
 static bool Evaluate(APValue &Result, EvalInfo &Info, const Expr *E);
+static bool EvaluateReflectionMetafunctionBuiltin(EvalInfo &Info,
+                                                  const CallExpr *E,
+                                                  unsigned BuiltinOp,
+                                                  APValue &Result);
+
 static bool EvaluateInPlace(APValue &Result, EvalInfo &Info,
                             const LValue &This, const Expr *E,
                             bool AllowNonLiteralTypes = false);
@@ -9042,6 +9047,11 @@ public:
 
   bool handleCallExpr(const CallExpr *E, APValue &Result,
                      const LValue *ResultSlot) {
+    unsigned BuiltinOp = E->getBuiltinCallee();
+    if (BuiltinOp &&
+        Info.Ctx.BuiltinInfo.isReflectionMetafunctionBuiltin(BuiltinOp))
+      return EvaluateReflectionMetafunctionBuiltin(Info, E, BuiltinOp, Result);
+
     CallScopeRAII CallScope(Info);
 
     const Expr *Callee = E->getCallee()->IgnoreParens();
@@ -10791,6 +10801,9 @@ static bool isOneByteCharacterType(QualType T) {
 
 bool PointerExprEvaluator::VisitBuiltinCallExpr(const CallExpr *E,
                                                 unsigned BuiltinOp) {
+  if (Info.Ctx.BuiltinInfo.isReflectionMetafunctionBuiltin(BuiltinOp))
+    return ExprEvaluatorBaseTy::VisitCallExpr(E);
+
   if (isOpaqueConstantCall(E))
     return Success(E);
 
@@ -11479,6 +11492,31 @@ static bool EvaluateReflectionMetafunctionBuiltin(EvalInfo &Info,
                                                   unsigned BuiltinOp,
                                                   APValue &Result) {
   switch (BuiltinOp) {
+  case Builtin::BI__builtin_meta_evaluate_trait: {
+    SemaProxy *Proxy = Info.getSemaProxy();
+    if (!Proxy) {
+      Info.FFDiag(E, diag::note_meta_trait_requires_sema);
+      return false;
+    }
+    auto Kind = static_cast<TypeTrait>(
+        cast<IntegerLiteral>(E->getArg(0))->getValue().getZExtValue());
+    SmallVector<TypeSourceInfo *, 4> Types;
+    for (const Expr *Arg : llvm::drop_begin(E->arguments())) {
+      APValue Reflection;
+      if (!EvaluateReflection(Arg, Reflection, Info))
+        return false;
+      if (Reflection.getReflectionOperandKind() != ReflectionKind::Type) {
+        Info.FFDiag(Arg, diag::note_meta_trait_not_type);
+        return false;
+      }
+      Types.push_back(
+          const_cast<TypeSourceInfo *>(static_cast<const TypeSourceInfo *>(
+              Reflection.getReflectionOpaqueOperand())));
+    }
+    Expr *Trait = Proxy->evaluateTypeTrait(Kind, E->getExprLoc(), Types,
+                                           E->getRParenLoc());
+    return Trait && Evaluate(Result, Info, Trait);
+  }
   case Builtin::BI__builtin_meta_is_type: {
     APValue Reflection;
     if (!EvaluateReflection(E->getArg(0), Reflection, Info))

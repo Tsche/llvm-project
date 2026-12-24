@@ -28,6 +28,10 @@ class EvalProxy : public clang::SemaProxy {
 public:
   explicit EvalProxy(clang::Sema &SemaRef) : SemaRef(SemaRef) {}
 
+  Expr *evaluateTypeTrait(TypeTrait Kind, SourceLocation Loc,
+                          llvm::ArrayRef<TypeSourceInfo *> Types,
+                          SourceLocation RParenLoc) override;
+
   void instantiateFunctionDefinition(SourceLocation PointOfInstantiation,
                                      FunctionDecl *Function) override;
 

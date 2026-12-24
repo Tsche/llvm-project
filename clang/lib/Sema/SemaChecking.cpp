@@ -3320,6 +3320,11 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
 
   FPOptions FPO;
   switch (BuiltinID) {
+  case Builtin::BI__builtin_meta_evaluate_trait:
+    if (CheckMetaEvaluateTrait(TheCall))
+      return ExprError();
+    break;
+
   case Builtin::BI__builtin___get_unsafe_stack_start:
   case Builtin::BI__builtin___get_unsafe_stack_bottom:
     Diag(TheCall->getBeginLoc(), diag::warn_deprecated_builtin)

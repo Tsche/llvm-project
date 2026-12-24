@@ -15,11 +15,15 @@
 #ifndef LLVM_CLANG_AST_SEMA_PROXY_H
 #define LLVM_CLANG_AST_SEMA_PROXY_H
 
+#include "clang/Basic/BuiltinTraits.h"
 #include "clang/Basic/SourceLocation.h"
+#include "llvm/ADT/ArrayRef.h"
 
 namespace clang {
 
 class FunctionDecl;
+class Expr;
+class TypeSourceInfo;
 
 /// Classes implementing SemaProxy present a restricted view of the (possibly
 /// mutating) actions and queries defined by language semantics against the
@@ -29,6 +33,10 @@ class FunctionDecl;
 class SemaProxy {
 public:
   virtual ~SemaProxy() = default;
+
+  virtual Expr *evaluateTypeTrait(TypeTrait Kind, SourceLocation Loc,
+                                  llvm::ArrayRef<TypeSourceInfo *> Types,
+                                  SourceLocation RParenLoc) = 0;
 
   virtual void
   instantiateFunctionDefinition(SourceLocation PointOfInstantiation,

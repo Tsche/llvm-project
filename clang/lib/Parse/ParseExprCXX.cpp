@@ -3577,6 +3577,60 @@ static ExpressionTrait ExpressionTraitFromTokKind(tok::TokenKind kind) {
   }
 }
 
+ExprResult Parser::ParseMetaEvaluateTrait() {
+  IdentifierInfo *II = Tok.getIdentifierInfo();
+  SourceLocation Loc = ConsumeToken();
+  if (!getLangOpts().Reflection) {
+    Diag(Loc, diag::err_meta_trait_disabled);
+    return ExprError();
+  }
+
+  CXXScopeSpec SS;
+  UnqualifiedId Name;
+  Name.setIdentifier(II, Loc);
+  ExprResult Callee = Actions.ActOnIdExpression(
+      getCurScope(), SS, SourceLocation(), Name, /*IsCall=*/true,
+      /*IsAddressOfOperand=*/false);
+  if (Callee.isInvalid())
+    return ExprError();
+
+  BalancedDelimiterTracker Parens(*this, tok::l_paren);
+  if (Parens.expectAndConsume())
+    return ExprError();
+
+  TypeTrait Trait;
+  switch (Tok.getKind()) {
+#define TYPE_TRAIT(N, Spelling, K) case tok::kw_##Spelling:
+#include "clang/Basic/TokenKinds.def"
+    Trait = TypeTraitFromTokKind(Tok.getKind());
+    break;
+  default:
+    Diag(Tok, diag::err_meta_expected_type_trait);
+    Parens.skipToEnd();
+    return ExprError();
+  }
+  ConsumeToken();
+  ExprVector Args;
+  while (TryConsumeToken(tok::comma)) {
+    ExprResult Arg = ParseAssignmentExpression();
+    if (Arg.isInvalid()) {
+      Parens.skipToEnd();
+      return ExprError();
+    }
+    if (Tok.is(tok::ellipsis))
+      Arg = Actions.ActOnPackExpansion(Arg.get(), ConsumeToken());
+    if (Arg.isInvalid())
+      return ExprError();
+    Args.push_back(Arg.get());
+  }
+  if (Parens.consumeClose())
+    return ExprError();
+
+  return Actions.ActOnMetaEvaluateTrait(getCurScope(), Callee.get(), Trait, Loc,
+                                        Parens.getOpenLocation(), Args,
+                                        Parens.getCloseLocation());
+}
+
 ExprResult Parser::ParseTypeTrait() {
   tok::TokenKind Kind = Tok.getKind();
 

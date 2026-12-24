@@ -19,6 +19,7 @@
 #include "clang/AST/InferAlloc.h"
 #include "clang/AST/OSLog.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/AST/SemaProxy.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/TargetBuiltins.h"
 #include "clang/Basic/TargetInfo.h"
@@ -4810,6 +4811,56 @@ static bool interp_builtin_ia32_cvt_vector_to_int(InterpState &S, CodePtr OpPC,
   return true;
 }
 
+static bool interp__builtin_meta_evaluate_trait(InterpState &S, CodePtr OpPC,
+                                                const CallExpr *Call) {
+  SemaProxy *Proxy = S.getSemaProxy();
+  if (!Proxy) {
+    S.FFDiag(Call, diag::note_meta_trait_requires_sema);
+    return false;
+  }
+
+  SmallVector<TypeSourceInfo *, 4> Types(Call->getNumArgs() - 1);
+  for (unsigned I = Call->getNumArgs(); I > 1; --I) {
+    Reflect R = S.Stk.pop<Reflect>();
+    if (R.getKind() != ReflectionKind::Type) {
+      S.FFDiag(Call->getArg(I - 1), diag::note_meta_trait_not_type);
+      return false;
+    }
+    Types[I - 2] =
+        const_cast<TypeSourceInfo *>(static_cast<const TypeSourceInfo *>(
+            R.toAPValue(S.getASTContext()).getReflectionOpaqueOperand()));
+  }
+  APSInt Selector;
+  if (!popToAPSInt(S, Call->getArg(0), Selector))
+    return false;
+  auto Kind = static_cast<TypeTrait>(Selector.getZExtValue());
+  Expr *Result = Proxy->evaluateTypeTrait(Kind, Call->getExprLoc(), Types,
+                                          Call->getRParenLoc());
+  if (!Result)
+    return false;
+
+  const auto *Trait = cast<TypeTraitExpr>(Result);
+  if (Trait->isStoredAsBoolean()) {
+    S.Stk.push<Boolean>(Boolean::from(Trait->getBoolValue()));
+    return true;
+  }
+  if (Trait->isStoredAsStringLiteral())
+    return GetStringPtr(S, Trait->getStringLiteral());
+  if (!Trait->getAPValue().isInt())
+    return false;
+  if (Trait->isStoredAsComparisonResult()) {
+    const ComparisonCategoryInfo &CmpInfo =
+        S.getASTContext().CompCategories.getInfoForType(Trait->getType());
+    auto Value =
+        ComparisonCategoryResult(Trait->getAPValue().getInt().getZExtValue());
+    return SetThreeWayComparisonField(
+        S, OpPC, S.Stk.peek<Pointer>(),
+        CmpInfo.getValueInfo(Value)->getIntValue());
+  }
+  pushInteger(S, Trait->getAPValue().getInt(), Call->getType());
+  return true;
+}
+
 static bool interp__builtin_meta_is_type(InterpState &S, CodePtr OpPC,
                                          const CallExpr *) {
   const Reflect &R = S.Stk.pop<Reflect>();
@@ -6975,6 +7026,9 @@ bool InterpretBuiltin(InterpState &S, CodePtr OpPC, const CallExpr *Call,
   case X86::BI__builtin_ia32_cvttpd2dq256:
   case X86::BI__builtin_ia32_cvttps2dq256:
     return interp_builtin_ia32_cvt_vector_to_int(S, OpPC, Call);
+
+  case Builtin::BI__builtin_meta_evaluate_trait:
+    return interp__builtin_meta_evaluate_trait(S, OpPC, Call);
 
   case Builtin::BI__builtin_meta_is_type:
     return interp__builtin_meta_is_type(S, OpPC, Call);
